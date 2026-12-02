@@ -1,0 +1,829 @@
+// ==UserScript==
+// @name         Timesheet Helper
+// @namespace    burnsmcd.timesheet-helper
+// @version      0.1.0
+// @description  Find and reuse Unanet charges and preview daily hour splits.
+// @match        https://tsheet.burnsmcd.com/action/time/edit*
+// @match        https://tsheet.burnsmcd.com/action/time/view*
+// @run-at       document-idle
+// @noframes
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const VERSION = '0.1.0';
+  const title = document.getElementById('page-title')?.textContent ?? '';
+  const owner = title.match(/\((\d+)\)\s*\(\d{1,2}\//)?.[1];
+  const dateRange = [...title.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)];
+  const sheet = new URL(location.href).searchParams.get('timesheetkey');
+  const edit = location.pathname === '/action/time/edit';
+  const view = ['/action/time/view', '/action/time/view/review'].includes(location.pathname);
+  if (!owner || dateRange.length !== 2 || !/^\d+$/.test(sheet ?? '') || (!edit && !view)) return;
+
+  const $page = unsafeWindow.jQuery;
+  const storeKey = `timesheet-helper.v1.${owner}`;
+  const blankState = { favorites: {}, usage: {}, increment: '' };
+  const active = new Map();
+  const draft = new Map();
+  const titleDate = ([, month, day, year]) => Date.UTC(+year, +month - 1, +day);
+  const rangeStart = titleDate(dateRange[0]);
+  const rangeEnd = titleDate(dateRange[1]);
+  const dayLength = 86_400_000;
+
+  const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
+  const folded = value => clean(value).toLocaleLowerCase('en-US');
+  const chargeKey = ({ project, task }) => JSON.stringify([folded(project), folded(task)]);
+  const chargeLabel = ({ project, task }) => `${project} · ${task}`;
+  const hasKey = value => Boolean(clean(value)) && value !== '0' && value !== '-1';
+  const grid = () => document.querySelector('form#time table#timesheet');
+  const nativeField = (kind, row) => document.getElementById(`${kind}_${row}`);
+
+  function state() {
+    return { ...blankState, ...GM_getValue(storeKey, {}) };
+  }
+
+  function remember(charges, timestamp) {
+    const saved = state();
+    for (const charge of charges) {
+      const key = chargeKey(charge);
+      const entry = saved.usage[key] ?? { charge, sheets: {} };
+      entry.charge = { ...entry.charge, ...charge };
+      entry.sheets[sheet] = Math.max(entry.sheets[sheet] ?? 0, timestamp);
+      saved.usage[key] = entry;
+    }
+    GM_setValue(storeKey, saved);
+  }
+
+  function readHistory() {
+    const table = document.querySelector('table.timesheet');
+    const charges = new Map();
+    let project = '';
+    for (const row of table?.rows ?? []) {
+      const projectCell = row.querySelector('td.project');
+      if (projectCell) project = clean(projectCell.textContent);
+      const task = clean(row.querySelector('td.task')?.textContent);
+      const hourCells = [...row.querySelectorAll('td.weekday, td.weekend, td.hours, td.total')];
+      if (!hourCells.length && row.cells.length > 5) hourCells.push(row.cells[row.cells.length - 1]);
+      const charged = hourCells.some(cell => {
+        const text = clean(cell.textContent);
+        return /^-?\d+(?:\.\d+)?$/.test(text) && Number(text) !== 0;
+      });
+      if (project && task && charged) {
+        const charge = { project, task };
+        charges.set(chargeKey(charge), charge);
+      }
+    }
+    return [...charges.values()];
+  }
+
+  function readRows() {
+    return [...grid()?.querySelectorAll('tr[id^="r"]') ?? []].flatMap(element => {
+      const id = element.id;
+      const projectField = nativeField('project_name', id);
+      const taskField = nativeField('task_name', id);
+      const projectKey = nativeField('project', id);
+      const taskKey = nativeField('task', id);
+      if (!/^r\d+$/.test(id) || !projectField || !taskField || !projectKey || !taskKey) return [];
+      const project = clean(projectField.value);
+      const task = clean(taskField.value);
+      const projectId = projectKey.value;
+      const taskId = taskKey.value;
+      return [{ element, id, projectField, taskField, projectKey, taskKey, project, task, projectId, taskId }];
+    });
+  }
+
+  function readDays() {
+    const headers = [...grid()?.querySelectorAll('th[id^="_t_date_"]') ?? []];
+    const dateFormat = new Intl.DateTimeFormat('en-US', {
+      weekday: 'short', month: 'numeric', day: 'numeric', timeZone: 'UTC'
+    });
+    if (headers.length !== (rangeEnd - rangeStart) / dayLength + 1) return [];
+    const days = headers.flatMap(header => {
+      const index = Number(header.id.slice('_t_date_'.length));
+      const nativeDay = clean(header.textContent).match(/(\d+)$/)?.[1];
+      const date = new Date(rangeStart + index * dayLength);
+      if (!Number.isInteger(index) || index < 0 || index >= headers.length || +nativeDay !== date.getUTCDate()) return [];
+      const halfFriday = date.getUTCDay() === 5 && headers.length > 1;
+      const suffix = halfFriday && index === 0 ? ' PM' : halfFriday && index === headers.length - 1 ? ' AM' : '';
+      return [{ index, label: dateFormat.format(date) + suffix }];
+    });
+    return days.length === headers.length ? days : [];
+  }
+
+  function hoursUnits(value) {
+    const normalized = clean(value);
+    return /^(?:\d{1,2}(?:\.\d{0,2})?|\.\d{1,2})$/.test(normalized)
+      ? Math.round(Number(normalized) * 100) : NaN;
+  }
+
+  function splitHours(dayEntries, chargeCount, increment) {
+    if (!chargeCount) throw new Error('Select at least one project and task.');
+    if (![1, 5, 10, 15, 25, 50, 100].includes(increment)) throw new Error('Select your Unanet hour increment.');
+    let rotation = 0;
+    return dayEntries.flatMap(day => {
+      if (!clean(day.hours)) return [];
+      const units = hoursUnits(day.hours);
+      if (!Number.isInteger(units) || units > 2400 || units % increment !== 0) {
+        throw new Error(`${day.label} needs hours from 0 to 24 in multiples of ${(increment / 100).toFixed(2)}.`);
+      }
+      if (!units) return [];
+      const increments = units / increment;
+      const base = Math.floor(increments / chargeCount);
+      const remainder = increments % chargeCount;
+      const allocations = Array.from({ length: chargeCount }, (_, index) => {
+        const extra = (index - rotation + chargeCount) % chargeCount < remainder;
+        return (base + Number(extra)) * increment;
+      });
+      rotation = (rotation + remainder) % chargeCount;
+      return [{ ...day, units, allocations }];
+    });
+  }
+
+  function widget(input) {
+    if (!$page || !input?.isConnected || input.disabled || input.readOnly) return null;
+    const picker = $page(input);
+    if (typeof picker.autocomplete !== 'function') return null;
+    const instance = picker.autocomplete('instance');
+    return instance && !instance.options.disabled && typeof instance.source === 'function' ? instance : null;
+  }
+
+  function lookUp(input, term) {
+    const instance = widget(input);
+    if (!instance) throw new Error('The native Unanet picker is unavailable for this row.');
+    return new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('The Unanet picker did not respond. Try again.')), 6000);
+      try {
+        instance.source({ term }, results => {
+          clearTimeout(deadline);
+          resolve(Array.isArray(results) ? results : []);
+        });
+      } catch (error) {
+        clearTimeout(deadline);
+        reject(error);
+      }
+    });
+  }
+
+  const optionTexts = option => typeof option === 'string'
+    ? [clean(option)] : [clean(option?.label), clean(option?.value)].filter(Boolean);
+
+  function codeOf(label) {
+    const code = clean(label).split(' ')[0];
+    return /^[\p{L}\d._/\-]+$/u.test(code) && /\d/.test(code) ? code : '';
+  }
+
+  function matchesName(left, right) {
+    if (folded(left) === folded(right)) return true;
+    const code = codeOf(left);
+    return Boolean(code) && folded(code) === folded(codeOf(right));
+  }
+
+  async function findOption(input, label) {
+    const code = codeOf(label);
+    for (const term of new Set([code || label, label])) {
+      const items = await lookUp(input, term);
+      const exact = items.filter(option => optionTexts(option).some(text => folded(text) === folded(label)));
+      if (exact.length === 1) return exact[0];
+      const coded = items.filter(option => optionTexts(option).some(text => matchesName(text, label)));
+      if (!exact.length && coded.length === 1) return coded[0];
+    }
+    throw new Error(`Unanet did not return one unambiguous match for “${label}” in this period.`);
+  }
+
+  async function chooseNative(input, idField, label, expectedId) {
+    const initial = [input.value, idField.value];
+    const raw = await findOption(input, label);
+    const item = typeof raw === 'string' ? { label: raw, value: raw } : raw;
+    const instance = widget(input);
+    if (!instance || initial[0] !== input.value || initial[1] !== idField.value || !idField.isConnected) {
+      throw new Error('A project or task field changed during Apply. Preview the split again.');
+    }
+    input.focus({ preventScroll: true });
+    const event = $page.Event('menuselect');
+    if (instance._trigger('select', event, { item }) && item.value != null) instance._value(item.value);
+    instance.term = instance._value();
+    instance.selectedItem = item;
+    instance.close(event);
+    input.blur();
+    if (!hasKey(idField.value) || (hasKey(expectedId) && idField.value !== expectedId) ||
+      ![label, ...optionTexts(item)].some(text => matchesName(input.value, text))) {
+      throw new Error(`Unanet did not select “${label}”. Review the native picker before trying again.`);
+    }
+  }
+
+  function rowHasHours(row) {
+    return [...row.element.querySelectorAll('input.hours')].some(field => occupied(field.value));
+  }
+
+  function occupied(value) {
+    return Boolean(clean(value)) && hoursUnits(value) !== 0;
+  }
+
+  function samePart(rowLabel, rowId, label, expectedId) {
+    if (!hasKey(rowId)) return false;
+    if (hasKey(expectedId)) return rowId === expectedId;
+    return matchesName(rowLabel, label);
+  }
+
+  function prepare(charges, days) {
+    const rows = readRows();
+    const reserved = new Set();
+    return charges.flatMap((charge, chargeIndex) => {
+      const entries = days.filter(day => day.allocations[chargeIndex] > 0);
+      if (!entries.length) return [];
+      const projectMatches = row => samePart(row.project, row.projectId, charge.project, charge.projectId);
+      const identical = rows.filter(row => projectMatches(row) && samePart(row.task, row.taskId, charge.task, charge.taskId));
+      if (identical.length > 1 || identical.some(row => reserved.has(row.id))) {
+        throw new Error(`More than one selection points to the same charge or row for ${chargeLabel(charge)}. Review duplicates in Unanet.`);
+      }
+      const existing = identical[0];
+      const staged = rows.find(row => !reserved.has(row.id) && projectMatches(row) && !row.task &&
+        !hasKey(row.taskId) && !rowHasHours(row) && widget(row.taskField));
+      const empty = rows.find(row => !reserved.has(row.id) && !row.project && !row.task &&
+        !hasKey(row.projectId) && !hasKey(row.taskId) && !rowHasHours(row) && widget(row.projectField));
+      const row = existing ?? staged ?? empty;
+      if (!row) throw new Error(`Add an empty row using Unanet’s Add Rows control for ${chargeLabel(charge)}, then preview again.`);
+      reserved.add(row.id);
+      const cells = entries.map(day => {
+        const field = document.getElementById(`d_${row.id}_${day.index}`);
+        if (!field || !row.element.contains(field) || field.disabled || field.readOnly || field.type !== 'text' || !field.getClientRects().length) {
+          throw new Error(`${day.label} is unavailable for ${chargeLabel(charge)}.`);
+        }
+        if (occupied(field.value)) throw new Error(`${day.label} already has hours for ${chargeLabel(charge)}. Existing hours are protected.`);
+        return { field, before: field.value, units: day.allocations[chargeIndex] };
+      });
+      return [{ row, charge, cells, selectProject: !existing && !staged, selectTask: !existing }];
+    });
+  }
+
+  function verifyRows(assignments) {
+    for (const { row, projectId, taskId, projectName, taskName, cells } of assignments) {
+      if (!row.element.isConnected || row.projectKey.value !== projectId || row.taskKey.value !== taskId ||
+        row.projectField.value !== projectName || row.taskField.value !== taskName) {
+        throw new Error('A charge row changed. Preview again before entering hours.');
+      }
+      for (const cell of cells) verifyWritable(cell);
+    }
+  }
+
+  function verifyWritable({ field, before }) {
+    if (!field.isConnected || field.disabled || field.readOnly || field.value !== before) {
+      throw new Error('An hour cell changed. Preview again to protect the existing entries.');
+    }
+  }
+
+  function setHours(field, value) {
+    field.focus({ preventScroll: true });
+    field.value = value;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    field.blur();
+  }
+
+  async function fill(assignments) {
+    const touched = [];
+    let selecting = false;
+    try {
+      for (const assignment of assignments) {
+        const { row, charge, selectProject, selectTask } = assignment;
+        if (!row.element.isConnected || row.projectId !== row.projectKey.value || row.taskId !== row.taskKey.value ||
+          row.project !== clean(row.projectField.value) || row.task !== clean(row.taskField.value)) {
+          throw new Error('A project or task changed. Preview the split again.');
+        }
+        if (selectProject) {
+          selecting = true;
+          await chooseNative(row.projectField, row.projectKey, charge.project, charge.projectId);
+        }
+        assignment.projectId = row.projectKey.value;
+        assignment.projectName = row.projectField.value;
+        if (selectTask) {
+          selecting = true;
+          await chooseNative(row.taskField, row.taskKey, charge.task, charge.taskId);
+        }
+        assignment.taskId = row.taskKey.value;
+        assignment.taskName = row.taskField.value;
+      }
+      verifyRows(assignments);
+      for (const { cells } of assignments) {
+        for (const cell of cells) {
+          verifyWritable(cell);
+          const entered = (cell.units / 100).toFixed(2);
+          touched.push(cell);
+          setHours(cell.field, entered);
+          if (hoursUnits(cell.field.value) !== cell.units || !cell.field.isConnected) {
+            throw new Error('Unanet changed or rejected an hour entry. Check the allowed increment and the native row.');
+          }
+        }
+      }
+    } catch (error) {
+      let restored = true;
+      for (const { field, before } of touched.reverse()) {
+        try {
+          if (field.isConnected && !field.disabled && !field.readOnly) setHours(field, before);
+          if (!field.isConnected || field.value !== before) restored = false;
+        } catch {
+          restored = false;
+        }
+      }
+      const hours = touched.length
+        ? (restored ? 'Hour values were restored.' : 'Review the hour cells. Some entries could not be restored.') : 'No hours were entered.';
+      throw new Error(`${error.message} ${hours}${selecting ? ' Review any project and task selections left in the form.' : ''}`);
+    }
+    return assignments.map(({ row }) => ({
+      project: clean(row.projectField.value), task: clean(row.taskField.value),
+      projectId: row.projectKey.value, taskId: row.taskKey.value
+    }));
+  }
+
+  const styles = `
+    :host {
+      --midnight:#002D59; --electric:#0066FF; --sapphire:#004ACC; --safety-neon:#E6F001;
+      --basic-black:#0A0817; --steel:#4D5E66; --cloud:#E3E8E8; --smoke:#A1AFB3;
+      --amber:#FFBF33; --lime:#9EDE24; --flame:#FF8D00; --burnt:#C96100; --azure:#1280FF;
+      all:initial; position:fixed; right:16px; bottom:16px; z-index:9999;
+      color:var(--basic-black); font:14px/1.45 system-ui, sans-serif;
+    }
+    *,*::before,*::after {box-sizing:border-box}
+    [hidden] {display:none!important}
+    button,input,select {font:inherit}
+    button {cursor:pointer; border:1px solid var(--smoke); border-radius:6px; background:white; color:var(--midnight); padding:6px 10px; min-height:32px}
+    button:hover:not(:disabled) {border-color:var(--sapphire); color:var(--sapphire)}
+    button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid var(--sapphire); outline-offset:2px}
+    button:disabled {opacity:.58; cursor:default}
+    .primary {background:var(--electric); border-color:var(--electric); color:white; font-weight:650}
+    .primary:hover:not(:disabled) {background:var(--sapphire); color:white}
+    .launch {display:flex; align-items:center; gap:9px; background:var(--midnight); color:white; border-color:var(--midnight); box-shadow:0 4px 18px #002D5933; padding:9px 12px}
+    .launch:hover:not(:disabled) {background:var(--sapphire); color:white}
+    .mark {display:inline-flex; color:var(--safety-neon)} .mark svg {height:18px; width:18px}
+    .panel {display:flex; flex-direction:column; width:min(520px,calc(100vw - 32px)); max-height:calc(100vh - 32px); margin:0; background:white; border:1px solid var(--smoke); border-radius:12px; overflow:hidden; box-shadow:0 10px 36px #002D5940}
+    .top {display:flex; align-items:center; gap:10px; background:var(--midnight); color:white; padding:12px 14px}
+    h2 {margin:0; font-size:17px; font-weight:700; flex:1}
+    h3 {font-size:14px; margin:12px 0 6px}
+    .version {font-size:11px; color:var(--cloud)}
+    .close {color:white; background:transparent; border-color:var(--smoke); line-height:1; font-size:19px; padding:2px 8px}
+    .close:hover:not(:disabled) {background:var(--sapphire); color:white}
+    nav {display:flex; gap:4px; overflow:auto; padding:8px 9px; background:var(--cloud); border-bottom:1px solid var(--smoke)}
+    nav button {white-space:nowrap; padding-inline:8px; font-size:13px; border-color:transparent; background:transparent}
+    nav button[aria-pressed=true] {background:var(--midnight); color:white; font-weight:650}
+    .body {overflow:auto; padding:0 14px 14px; min-height:100px}
+    .feedback {margin:0; padding:8px 14px; border-top:1px solid var(--cloud); border-left:4px solid var(--azure); font-size:13px; overflow-wrap:anywhere}
+    .feedback[data-type=error] {border-left-color:var(--burnt)}
+    .feedback[data-type=warning] {border-left-color:var(--flame)}
+    .feedback[data-type=busy] {border-left-color:var(--amber)}
+    .feedback[data-type=success] {border-left-color:var(--lime)}
+    .feedback:empty {display:none}
+    .muted,small {color:var(--steel)}
+    .muted {margin:8px 0}
+    .label {display:block; font-weight:650; margin:10px 0 4px}
+    input,select {color:inherit; background:white; padding:6px 8px; border:1px solid var(--smoke); border-radius:5px; max-width:100%; min-width:0; min-height:32px}
+    .wide {width:100%}
+    .row {display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+    .row select {flex:1; width:0}
+    .charges {list-style:none; margin:8px 0 0; padding:0}
+    .charges li {display:flex; align-items:center; gap:6px; border-bottom:1px solid var(--cloud); padding:7px 0}
+    .details {flex:1; min-width:0; overflow-wrap:anywhere}
+    .details strong, .details small {display:block}
+    .pin[aria-pressed=true] {background:var(--safety-neon); border-color:var(--midnight)}
+    .dates {display:grid; margin:8px 0; grid-template-columns:repeat(auto-fit,minmax(100px,1fr)); gap:7px}
+    .dates label {display:grid; gap:3px}
+    .dates input {width:100%}
+    .actions {display:flex; flex-wrap:wrap; gap:8px; margin-top:12px}
+    .matrix {width:100%; overflow:auto; margin-top:10px}
+    table {border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums}
+    th,td {border-bottom:1px solid var(--cloud); padding:5px 7px; text-align:right; white-space:nowrap}
+    th:first-child,td:first-child {text-align:left}
+    thead,tfoot {background:var(--cloud); color:var(--midnight); font-weight:650}
+    fieldset {border:0; margin:0; padding:0; min-width:0}
+  `;
+
+  const brandMark = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="97.9 0 43.5 46" fill="currentColor" aria-hidden="true">
+    <g><rect x="113.4" y="-0.2" transform="matrix(0.7071 -0.7071 0.7071 0.7071 27.6524 85.5423)" width="7.3" height="19.3" />
+    <polygon points="141.4,46 131.1,46 99,13.9 104.1,8.7" /><polygon points="97.9,30.3 113.7,46 124,46 103.1,25.1" /></g></svg>`;
+
+  function node(tag, text = '', className = '') {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    element.className = className;
+    return element;
+  }
+
+  function button(text, onClick, className) {
+    const control = node('button', text, className);
+    control.type = 'button';
+    control.addEventListener('click', onClick);
+    return control;
+  }
+
+  function controlLabel(text, control, className = 'label') {
+    const label = node('label', text, className);
+    if (!control.id) control.id = `helper-${text.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+    label.htmlFor = control.id;
+    return label;
+  }
+
+  const mount = node('div');
+  mount.id = 'burnsmcd-timesheet-helper';
+  const root = mount.attachShadow({ mode: 'open' });
+  const panel = node('section', '', 'panel');
+  panel.id = 'timesheet-helper-panel';
+  panel.setAttribute('aria-labelledby', 'timesheet-helper-title');
+  panel.hidden = true;
+  const mark = node('span', '', 'mark');
+  mark.innerHTML = brandMark;
+  const launcher = button('Timesheet Helper', () => showPanel(true), 'launch');
+  launcher.prepend(mark.cloneNode(true));
+  launcher.setAttribute('aria-controls', panel.id);
+  launcher.setAttribute('aria-expanded', 'false');
+  const heading = node('h2', 'Timesheet Helper');
+  heading.id = 'timesheet-helper-title';
+  const close = button('×', () => showPanel(false), 'close');
+  close.setAttribute('aria-label', 'Close Timesheet Helper');
+  const top = node('header', '', 'top');
+  top.append(mark, heading, node('span', `v${VERSION}`, 'version'), close);
+  const navigation = node('nav');
+  navigation.setAttribute('aria-label', 'Timesheet Helper sections');
+  const body = node('div', '', 'body');
+  const feedback = node('p', '', 'feedback');
+  feedback.setAttribute('role', 'status');
+  panel.append(top, navigation, body, feedback);
+  root.append(node('style', styles), launcher, panel);
+  document.body.append(mount);
+
+  let tab = edit ? 'Search' : 'History';
+  let query = '';
+  let projectScope = '';
+  let nativeResults = [];
+  let searchRun = 0;
+  let busy = false;
+
+  function message(text = '', type = '') {
+    feedback.textContent = text;
+    feedback.dataset.type = type;
+  }
+
+  function showPanel(open) {
+    panel.hidden = !open;
+    launcher.hidden = open;
+    launcher.setAttribute('aria-expanded', String(open));
+    if (open) {
+      if (!busy) render();
+      (body.querySelector('input[type="search"]') ?? close).focus();
+    } else {
+      if (!busy) searchRun++;
+      launcher.focus();
+    }
+  }
+
+  root.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !panel.hidden) {
+      event.stopPropagation();
+      showPanel(false);
+    }
+  });
+
+  function navigate(name) {
+    if (busy) return;
+    searchRun++;
+    tab = name;
+    message();
+    render();
+    navigation.querySelector('[aria-pressed="true"]')?.focus();
+  }
+
+  function recordList() {
+    const saved = state();
+    const combined = new Map();
+    const add = (charge, extras = {}) => {
+      const key = chargeKey(charge);
+      combined.set(key, { key, ...combined.get(key), ...charge, ...extras });
+    };
+    for (const entry of Object.values(saved.usage)) {
+      const dates = Object.values(entry.sheets);
+      add(entry.charge, { count: dates.length, recent: Math.max(0, ...dates) });
+    }
+    for (const favorite of Object.values(saved.favorites)) add(favorite, { pinned: true });
+    for (const row of readRows()) {
+      if (row.project && row.task && hasKey(row.projectId) && hasKey(row.taskId)) {
+        const { project, task, projectId, taskId } = row;
+        add({ project, task, projectId, taskId });
+      }
+    }
+    for (const charge of nativeResults) add(charge);
+    return [...combined.values()];
+  }
+
+  function chargeList(container, records, refresh) {
+    const list = node('ul', '', 'charges');
+    for (const record of records.slice(0, 60)) {
+      const { key, project, task, projectId, taskId, pinned, count } = record;
+      const charge = { project, task, projectId, taskId };
+      const details = node('div', '', 'details');
+      details.append(node('strong', task), node('small', project + (count ? ` · ${count} ${count === 1 ? 'timesheet' : 'timesheets'}` : '')));
+      const pin = button(pinned ? '★' : '☆', () => {
+        const saved = state();
+        if (saved.favorites[key]) delete saved.favorites[key];
+        else saved.favorites[key] = charge;
+        GM_setValue(storeKey, saved);
+        refresh();
+        container.querySelectorAll('.pin')[records.indexOf(record)]?.focus();
+      }, 'pin');
+      pin.title = pinned ? 'Remove favorite' : 'Add favorite';
+      pin.setAttribute('aria-pressed', String(Boolean(pinned)));
+      pin.setAttribute('aria-label', `${pin.title} ${chargeLabel(charge)}`);
+      const select = button(active.has(key) ? 'Selected' : 'Select', () => {
+        if (active.has(key)) active.delete(key);
+        else active.set(key, charge);
+        refresh();
+        container.querySelectorAll('.pick')[records.indexOf(record)]?.focus();
+      }, 'pick');
+      select.setAttribute('aria-pressed', String(active.has(key)));
+      select.setAttribute('aria-label', `${active.has(key) ? 'Deselect' : 'Select'} ${chargeLabel(charge)} for split`);
+      const item = node('li');
+      item.append(details, pin, select);
+      list.append(item);
+    }
+    container.replaceChildren(list);
+    if (records.length > 60) container.append(node('p', 'Showing 60 results. Refine your search to narrow the list.', 'muted'));
+  }
+
+  function renderSearch() {
+    const search = node('input', '', 'wide');
+    search.type = 'search';
+    search.value = query;
+    search.placeholder = 'Project number, task code, or name';
+    const scope = node('select');
+    const scopes = new Map();
+    const first = new Option('All saved and current charges', '');
+    scope.append(first);
+    for (const row of readRows()) {
+      if (row.project && hasKey(row.projectId) && !scopes.has(row.projectId)) {
+        scopes.set(row.projectId, row);
+        scope.append(new Option(row.project, row.projectId));
+      }
+    }
+    scope.value = scopes.has(projectScope) ? projectScope : '';
+    projectScope = scope.value;
+    const results = node('div');
+    const hint = node('p', 'To look up tasks for another project, choose that project in an empty Unanet row, then refresh the project list.', 'muted');
+    const show = () => {
+      const words = folded(query).split(' ').filter(Boolean);
+      const scoped = scopes.get(projectScope);
+      const records = recordList().filter(record => {
+        const nativeMatch = nativeResults.some(charge => chargeKey(charge) === record.key);
+        const match = words.every(word => folded(`${record.project} ${record.task}`).includes(word));
+        return (!scoped || matchesName(record.project, scoped.project)) && (nativeMatch || match);
+      }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+        (b.count ?? 0) - (a.count ?? 0) || (b.recent ?? 0) - (a.recent ?? 0) || a.task.localeCompare(b.task));
+      chargeList(results, records, show);
+      if (!records.length) results.append(node('p', 'No matching charges.', 'muted'));
+      updateSplitCount();
+    };
+    const searchNative = async () => {
+      const row = scopes.get(projectScope);
+      if (!row || !clean(query)) {
+        message('Choose a project and enter part of a task code or name.', 'warning');
+        return;
+      }
+      const requested = ++searchRun;
+      find.disabled = true;
+      message('Searching Unanet…', 'busy');
+      try {
+        const items = await lookUp(row.taskField, clean(query));
+        if (requested !== searchRun) return;
+        if (!row.element.isConnected || row.projectKey.value !== row.projectId) {
+          throw new Error('The project changed in Unanet. Refresh the project list and search again.');
+        }
+        nativeResults = items.flatMap(item => {
+          const [label] = optionTexts(item);
+          return label ? [{ project: row.project, task: label, projectId: row.projectId }] : [];
+        });
+        show();
+        message(nativeResults.length ? '' : 'Unanet returned no tasks for that search. Try a shorter code or name.');
+      } catch (error) {
+        if (requested === searchRun) message(error.message, 'error');
+      } finally {
+        if (requested === searchRun) find.disabled = !projectScope;
+      }
+    };
+    const find = button('Search Unanet', searchNative);
+    find.disabled = !projectScope;
+    const refresh = button('Refresh projects', () => {
+      searchRun++;
+      nativeResults = [];
+      message();
+      render();
+      body.querySelector('select')?.focus();
+    });
+    const reset = () => {
+      searchRun++;
+      nativeResults = [];
+      find.disabled = !projectScope;
+      message();
+      show();
+    };
+    search.addEventListener('input', () => { query = search.value; reset(); });
+    search.addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      if (!find.disabled) searchNative();
+    });
+    scope.addEventListener('change', () => { projectScope = scope.value; reset(); });
+    const filters = node('div', '', 'row');
+    filters.append(scope, find, refresh);
+    body.append(controlLabel('Search charges', search), search, controlLabel('Project scope', scope), filters, hint, results);
+    show();
+  }
+
+  function renderSaved() {
+    const results = node('div');
+    const instructions = {
+      Favorites: 'Star charges in Search, Recent, or Most Used to keep them here.',
+      Recent: 'Most recently applied or imported charges. Import from a completed timesheet to get started.',
+      'Most Used': 'Ranked by distinct timesheets where a charge was applied or imported.'
+    };
+    const show = () => {
+      const records = recordList().filter(record => tab === 'Favorites' ? record.pinned : record.count);
+      records.sort((a, b) => {
+        if (tab === 'Favorites') return a.project.localeCompare(b.project) || a.task.localeCompare(b.task);
+        return (tab === 'Most Used' ? b.count - a.count : 0) || b.recent - a.recent || a.task.localeCompare(b.task);
+      });
+      chargeList(results, records, show);
+      if (!records.length) results.append(node('p', 'No charges here yet.', 'muted'));
+      updateSplitCount();
+    };
+    body.append(node('p', instructions[tab], 'muted'), results);
+    show();
+  }
+
+  function renderHistory() {
+    const charges = readHistory();
+    body.append(node('p', 'Import project and task names with recorded hours into Recent and Most Used. The helper stores charge names and usage counts in this browser.', 'muted'));
+    const importButton = button(`Import ${charges.length} ${charges.length === 1 ? 'charge' : 'charges'}`, () => {
+      remember(charges, rangeEnd);
+      message(`Imported ${charges.length} ${charges.length === 1 ? 'charge' : 'charges'} from this timesheet.`, 'success');
+    }, 'primary');
+    importButton.disabled = !charges.length;
+    body.append(importButton);
+    if (!charges.length) body.append(node('p', 'No project/task rows with recorded hours were found on this page.', 'muted'));
+  }
+
+  const formatHours = units => (units / 100).toFixed(2);
+
+  function renderMatrix(output, charges, plan) {
+    const table = node('table');
+    table.setAttribute('aria-label', 'Daily hour split preview');
+    const header = node('thead');
+    const labels = node('tr');
+    labels.append(node('th', 'Charge'));
+    for (const day of plan) labels.append(node('th', day.label));
+    labels.append(node('th', 'Total'));
+    header.append(labels);
+    const rows = node('tbody');
+    charges.forEach((charge, index) => {
+      const row = node('tr');
+      const name = node('th', chargeLabel(charge));
+      name.scope = 'row';
+      row.append(name);
+      const amounts = plan.map(day => day.allocations[index]);
+      for (const units of amounts) row.append(node('td', units ? formatHours(units) : '—'));
+      row.append(node('td', formatHours(amounts.reduce((sum, units) => sum + units, 0))));
+      rows.append(row);
+    });
+    const footer = node('tfoot');
+    const totals = node('tr');
+    totals.append(node('th', 'Hours to add'));
+    for (const day of plan) totals.append(node('td', formatHours(day.units)));
+    totals.append(node('td', formatHours(plan.reduce((sum, day) => sum + day.units, 0))));
+    footer.append(totals);
+    table.append(header, rows, footer);
+    output.replaceChildren(table);
+  }
+
+  function renderSplit() {
+    const days = readDays();
+    const fields = node('fieldset');
+    const selected = node('ul', '', 'charges');
+    const charges = [...active.values()];
+    const matrix = node('div', '', 'matrix');
+    let plan = [];
+    const clearPreview = () => {
+      plan = [];
+      matrix.replaceChildren();
+      apply.disabled = true;
+      message();
+    };
+    for (const [key, charge] of active) {
+      const item = node('li');
+      const remove = button('Remove', () => {
+        active.delete(key);
+        message();
+        render();
+        body.querySelector('button')?.focus();
+      });
+      remove.setAttribute('aria-label', `Remove ${chargeLabel(charge)} from split`);
+      item.append(node('span', chargeLabel(charge), 'details'), remove);
+      selected.append(item);
+    }
+    const dates = node('div', '', 'dates');
+    for (const day of days) {
+      const input = node('input');
+      input.type = 'text';
+      input.inputMode = 'decimal';
+      input.value = draft.get(day.index) ?? '';
+      const label = controlLabel(day.label, input, '');
+      label.append(input);
+      input.addEventListener('input', () => { draft.set(day.index, input.value); clearPreview(); });
+      dates.append(label);
+    }
+    const increment = node('select');
+    increment.append(new Option('Select increment', ''));
+    for (const units of [1, 5, 10, 15, 25, 50, 100]) increment.append(new Option(formatHours(units), String(units)));
+    increment.value = state().increment;
+    increment.addEventListener('change', () => {
+      const saved = state();
+      saved.increment = increment.value;
+      GM_setValue(storeKey, saved);
+      clearPreview();
+    });
+    const preview = button('Preview split', () => {
+      clearPreview();
+      try {
+        if (!days.length) throw new Error('The native date columns could not be verified.');
+        const proposed = splitHours(days.map(day => ({ ...day, hours: draft.get(day.index) })), charges.length, +increment.value);
+        if (!proposed.length) throw new Error('Enter hours for at least one day.');
+        renderMatrix(matrix, charges, proposed);
+        prepare(charges, proposed);
+        plan = proposed;
+        apply.disabled = false;
+        message('Preview ready. Apply fills the open form for your review.');
+      } catch (error) {
+        message(error.message, 'warning');
+      }
+    });
+    const apply = button('Apply to form', async () => {
+      if (!plan.length || busy) return;
+      busy = true;
+      fields.disabled = true;
+      for (const tabButton of navigation.querySelectorAll('button')) tabButton.disabled = true;
+      message('Verifying charges and filling hours…', 'busy');
+      try {
+        const verified = readDays();
+        if (days.length !== verified.length || days.some((day, index) => day.index !== verified[index].index || day.label !== verified[index].label)) {
+          throw new Error('The date columns changed. Reopen the Split panel and preview again.');
+        }
+        const applied = await fill(prepare(charges, plan));
+        try {
+          remember(applied, Date.now());
+          message('Hours are in the open form. Review your totals, then use Unanet to save or submit.', 'success');
+        } catch {
+          message('Hours are in the open form. The browser could not store the charge history.', 'warning');
+        }
+      } catch (error) {
+        message(error.message, 'error');
+      } finally {
+        plan = [];
+        apply.disabled = true;
+        fields.disabled = false;
+        for (const tabButton of navigation.querySelectorAll('button')) tabButton.disabled = false;
+        busy = false;
+        if (!panel.hidden) preview.focus();
+      }
+    }, 'primary');
+    apply.disabled = true;
+    const actions = node('div', '', 'actions');
+    actions.append(preview, apply);
+    fields.append(node('h3', 'Selected charges'), selected);
+    if (!charges.length) fields.append(node('p', 'Select charges from Search, Favorites, Recent, or Most Used.', 'muted'));
+    fields.append(node('h3', 'Hours to allocate by day'), dates, controlLabel('Unanet hour increment', increment), increment,
+      node('p', 'Choose the increment your timesheet accepts. Blank days are skipped.', 'muted'), actions, matrix);
+    body.append(fields);
+  }
+
+  function updateSplitCount() {
+    const split = navigation.querySelector('[data-section="Split"]');
+    if (split) split.textContent = active.size ? `Split (${active.size})` : 'Split';
+  }
+
+  function render() {
+    navigation.replaceChildren();
+    body.replaceChildren();
+    navigation.hidden = !edit;
+    if (edit) {
+      for (const name of ['Search', 'Favorites', 'Recent', 'Most Used', 'Split']) {
+        const control = button(name, () => navigate(name));
+        control.setAttribute('aria-pressed', String(tab === name));
+        control.dataset.section = name;
+        navigation.append(control);
+      }
+    }
+    updateSplitCount();
+    if (tab === 'Search') renderSearch();
+    else if (tab === 'Split') renderSplit();
+    else if (tab === 'History') renderHistory();
+    else renderSaved();
+  }
+})();
