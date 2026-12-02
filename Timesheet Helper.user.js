@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Timesheet Helper
 // @namespace    burnsmcd.timesheet-helper
-// @version      0.1.0
+// @version      0.1.1
 // @description  Find and reuse Unanet charges and preview daily hour splits.
 // @match        https://tsheet.burnsmcd.com/action/time/edit*
 // @match        https://tsheet.burnsmcd.com/action/time/view*
@@ -15,14 +15,27 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.1.0';
-  const title = document.getElementById('page-title')?.textContent ?? '';
-  const owner = title.match(/\((\d+)\)\s*\(\d{1,2}\//)?.[1];
+  const VERSION = '0.1.1';
+  const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
+  const folded = value => clean(value).toLocaleLowerCase('en-US');
+  const nameKey = value => (folded(value).normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ');
+  const title = clean(document.getElementById('page-title')?.textContent);
+  // Edit headings put the surname first and omit the employee number shown on read-only sheets.
+  const timesheetHeading = title.match(/\bTimesheet for\s+(.+?)\s+(?:\((\d+)\)\s+)?\(\d{1,2}\/\d{1,2}\/\d{4}\b/i);
+  const employeeNumber = timesheetHeading?.[2];
   const dateRange = [...title.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)];
   const sheet = new URL(location.href).searchParams.get('timesheetkey');
   const edit = location.pathname === '/action/time/edit';
   const view = ['/action/time/view', '/action/time/view/review'].includes(location.pathname);
-  if (!owner || dateRange.length !== 2 || !/^\d+$/.test(sheet ?? '') || (!edit && !view)) return;
+  if (!timesheetHeading || dateRange.length !== 2 || !/^\d+$/.test(sheet ?? '') || (!edit && !view)) return;
+
+  const account = [...document.querySelectorAll('#page-footer a')]
+    .flatMap(link => [link.textContent, link.title, link.getAttribute('aria-label')])
+    .map(value => clean(value).match(/\bLogged in as\s+(.+?)\s+\(([^()\s]+)\)/i))
+    .find(Boolean);
+  const ownSheet = account && nameKey(timesheetHeading[1]) === nameKey(account[1]);
+  const owner = ownSheet ? `account.${folded(account[2])}` : employeeNumber;
+  if (!owner) return;
 
   const $page = unsafeWindow.jQuery;
   const storeKey = `timesheet-helper.v1.${owner}`;
@@ -34,8 +47,6 @@
   const rangeEnd = titleDate(dateRange[1]);
   const dayLength = 86_400_000;
 
-  const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
-  const folded = value => clean(value).toLocaleLowerCase('en-US');
   const chargeKey = ({ project, task }) => JSON.stringify([folded(project), folded(task)]);
   const chargeLabel = ({ project, task }) => `${project} · ${task}`;
   const hasKey = value => Boolean(clean(value)) && value !== '0' && value !== '-1';
@@ -44,6 +55,26 @@
 
   function state() {
     return { ...blankState, ...GM_getValue(storeKey, {}) };
+  }
+
+  function migrateLegacyStorage() {
+    if (!ownSheet || !employeeNumber) return;
+    const saved = state();
+    if (saved.migratedEmployee === employeeNumber) return;
+    const legacy = GM_getValue(`timesheet-helper.v1.${employeeNumber}`, null);
+    if (!legacy) return;
+
+    saved.favorites = { ...legacy.favorites, ...saved.favorites };
+    saved.increment ||= legacy.increment || '';
+    for (const [key, oldEntry] of Object.entries(legacy.usage ?? {})) {
+      const entry = saved.usage[key];
+      saved.usage[key] = {
+        charge: { ...oldEntry.charge, ...entry?.charge },
+        sheets: { ...oldEntry.sheets, ...entry?.sheets }
+      };
+    }
+    saved.migratedEmployee = employeeNumber;
+    GM_setValue(storeKey, saved);
   }
 
   function remember(charges, timestamp) {
@@ -452,6 +483,11 @@
   panel.append(top, navigation, body, feedback);
   root.append(node('style', styles), launcher, panel);
   document.body.append(mount);
+  try {
+    migrateLegacyStorage();
+  } catch (error) {
+    console.warn('Timesheet Helper could not migrate legacy charge history.', error);
+  }
 
   let tab = edit ? 'Search' : 'History';
   let query = '';
