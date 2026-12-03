@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         Timesheet Helper
 // @namespace    burnsmcd.timesheet-helper
-// @version      0.1.4
+// @version      0.1.5
 // @description  Find and reuse Unanet charges and preview daily hour splits.
+// @updateURL    https://raw.githubusercontent.com/atroedel-BMcD/timesheet-helper/refs/heads/main/Timesheet%20Helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/atroedel-BMcD/timesheet-helper/refs/heads/main/Timesheet%20Helper.user.js
 // @match        https://tsheet.burnsmcd.com/action/*
 // @run-at       document-idle
 // @noframes
@@ -15,7 +17,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.1.4';
+  const VERSION = '0.1.5';
   const QUARTER_HOUR = 25;
   const { origin, pathname, searchParams } = new URL(location.href);
   if (origin !== 'https://tsheet.burnsmcd.com' || !pathname.startsWith('/action/')) return;

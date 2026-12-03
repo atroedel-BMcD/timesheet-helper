@@ -5,8 +5,16 @@ const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 
 const script = readFileSync(path.join(__dirname, '..', 'Timesheet Helper.user.js'), 'utf8');
+const scriptVersion = script.match(/^\/\/ @version\s+(\S+)$/m)[1];
 const accountKey = 'timesheet-helper.v1.account.example';
 const employeeKey = 'timesheet-helper.v1.90701';
+
+test('Tampermonkey checks and downloads from the Raw main branch URL', () => {
+  const expected = 'https://raw.githubusercontent.com/atroedel-BMcD/timesheet-helper/refs/heads/main/Timesheet%20Helper.user.js';
+  for (const field of ['updateURL', 'downloadURL']) {
+    assert.equal(script.match(new RegExp(`^// @${field}\\s+(\\S+)$`, 'm'))?.[1], expected);
+  }
+});
 
 function element(tag = 'div') {
   const listeners = new Map();
@@ -120,7 +128,7 @@ test('dashboard and project-save pages both register the launcher without a time
     const store = new Map();
     const menu = new Map();
     const root = load({ url, heading: 'Unanet', store, menu }).shadowRoot;
-    menu.get('Open Timesheet Helper (v0.1.4)')();
+    menu.get(`Open Timesheet Helper (v${scriptVersion})`)();
     const link = descendants(root, child => child.tagName === 'A')[0];
     assert.equal(link.textContent, 'Open current timesheet');
     assert.equal(link.href, '/action/time/current');

@@ -4,11 +4,11 @@ A Tampermonkey userscript for the Burns & McDonnell Unanet timesheet. It keeps f
 
 ## Install
 
-1. In Chrome with Tampermonkey enabled, open the Tampermonkey dashboard and choose **Create a new script**.
-2. Replace the template with the entire contents of `Timesheet Helper.user.js` and save it in Tampermonkey.
+1. In Chrome with Tampermonkey enabled, open the [Raw userscript for the `main` branch](https://raw.githubusercontent.com/atroedel-BMcD/timesheet-helper/refs/heads/main/Timesheet%20Helper.user.js).
+2. Choose **Install** or **Update** when Tampermonkey opens the script. Use the same link to update an existing installation in place if an update check misses a release.
 3. In the same Chrome profile, open Unanet and choose **Timesheet Helper** in the lower-right corner or **Open Timesheet Helper** in the Tampermonkey menu. From other Unanet pages, choose **Open current timesheet** and enter **Edit** mode. Use the launcher on read-only timesheets to import history.
 
-To update an existing installation, replace the code in its Tampermonkey editor and save. If you imported history in v0.1.0, open one of your read-only timesheets after updating to bring that history into the edit panel. If the launcher is still missing, check that the script is enabled and that Chrome allows Tampermonkey to run userscripts. [Tampermonkey setup help](https://www.tampermonkey.net/faq.php?locale=en&q=Q209)
+The installed script checks the Raw `main` branch URL for newer versions. If you imported history in v0.1.0, open one of your read-only timesheets after updating to bring that history into the edit panel. If the launcher is missing, check that the script is enabled and that Chrome allows Tampermonkey to run userscripts. [Tampermonkey setup help](https://www.tampermonkey.net/faq.php?locale=en&q=Q209)
 
 ## Use the helper
 
