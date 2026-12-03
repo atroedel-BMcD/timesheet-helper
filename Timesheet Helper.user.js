@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Timesheet Helper
 // @namespace    burnsmcd.timesheet-helper
-// @version      0.1.1
+// @version      0.1.2
 // @description  Find and reuse Unanet charges and preview daily hour splits.
 // @match        https://tsheet.burnsmcd.com/action/time/edit*
 // @match        https://tsheet.burnsmcd.com/action/time/view*
@@ -15,7 +15,8 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.1.1';
+  const VERSION = '0.1.2';
+  const QUARTER_HOUR = 25;
   const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
   const folded = value => clean(value).toLocaleLowerCase('en-US');
   const nameKey = value => (folded(value).normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ');
@@ -39,7 +40,7 @@
 
   const $page = unsafeWindow.jQuery;
   const storeKey = `timesheet-helper.v1.${owner}`;
-  const blankState = { favorites: {}, usage: {}, increment: '' };
+  const blankState = { favorites: {}, usage: {} };
   const active = new Map();
   const draft = new Map();
   const titleDate = ([, month, day, year]) => Date.UTC(+year, +month - 1, +day);
@@ -49,9 +50,11 @@
 
   const chargeKey = ({ project, task }) => JSON.stringify([folded(project), folded(task)]);
   const chargeLabel = ({ project, task }) => `${project} · ${task}`;
+  const selectionLabel = charge => chargeLabel(charge) + (charge.rowNumber ? ` (row ${charge.rowNumber})` : '');
   const hasKey = value => Boolean(clean(value)) && value !== '0' && value !== '-1';
   const grid = () => document.querySelector('form#time table#timesheet');
   const nativeField = (kind, row) => document.getElementById(`${kind}_${row}`);
+  const nativeRowDetails = id => ['paycode_name', 'loc_name'].map(kind => clean(nativeField(kind, id)?.value));
 
   function state() {
     return { ...blankState, ...GM_getValue(storeKey, {}) };
@@ -65,7 +68,6 @@
     if (!legacy) return;
 
     saved.favorites = { ...legacy.favorites, ...saved.favorites };
-    saved.increment ||= legacy.increment || '';
     for (const [key, oldEntry] of Object.entries(legacy.usage ?? {})) {
       const entry = saved.usage[key];
       saved.usage[key] = {
@@ -127,6 +129,16 @@
     });
   }
 
+  function currentTaskRows() {
+    return readRows().flatMap((row, index) => {
+      const { id, element, project, task, projectId, taskId } = row;
+      if (!project || !task || !hasKey(projectId) || !hasKey(taskId)) return [];
+      const rowNumber = index + 1;
+      const rowDetails = nativeRowDetails(id);
+      return [{ key: chargeKey(row), project, task, projectId, taskId, targetRow: element, rowNumber, rowDetails }];
+    });
+  }
+
   function readDays() {
     const headers = [...grid()?.querySelectorAll('th[id^="_t_date_"]') ?? []];
     const dateFormat = new Intl.DateTimeFormat('en-US', {
@@ -151,23 +163,22 @@
       ? Math.round(Number(normalized) * 100) : NaN;
   }
 
-  function splitHours(dayEntries, chargeCount, increment) {
+  function splitHours(dayEntries, chargeCount) {
     if (!chargeCount) throw new Error('Select at least one project and task.');
-    if (![1, 5, 10, 15, 25, 50, 100].includes(increment)) throw new Error('Select your Unanet hour increment.');
     let rotation = 0;
     return dayEntries.flatMap(day => {
       if (!clean(day.hours)) return [];
       const units = hoursUnits(day.hours);
-      if (!Number.isInteger(units) || units > 2400 || units % increment !== 0) {
-        throw new Error(`${day.label} needs hours from 0 to 24 in multiples of ${(increment / 100).toFixed(2)}.`);
+      if (!Number.isInteger(units) || units > 2400 || units % QUARTER_HOUR !== 0) {
+        throw new Error(`${day.label} needs hours from 0 to 24 in 0.25-hour steps.`);
       }
       if (!units) return [];
-      const increments = units / increment;
+      const increments = units / QUARTER_HOUR;
       const base = Math.floor(increments / chargeCount);
       const remainder = increments % chargeCount;
       const allocations = Array.from({ length: chargeCount }, (_, index) => {
         const extra = (index - rotation + chargeCount) % chargeCount < remainder;
-        return (base + Number(extra)) * increment;
+        return (base + Number(extra)) * QUARTER_HOUR;
       });
       rotation = (rotation + remainder) % chargeCount;
       return [{ ...day, units, allocations }];
@@ -260,21 +271,36 @@
     return matchesName(rowLabel, label);
   }
 
+  function existingRow(rows, charge) {
+    if (charge.targetRow) {
+      const selected = rows.find(row => row.element === charge.targetRow && row.projectId === charge.projectId &&
+        row.taskId === charge.taskId && row.project === charge.project && row.task === charge.task);
+      const details = selected && nativeRowDetails(selected.id);
+      if (!details || charge.rowDetails.some((value, index) => value !== details[index])) {
+        throw new Error(`${selectionLabel(charge)} changed in Unanet. Remove it from the split and select the current row again.`);
+      }
+      return selected;
+    }
+    const matching = rows.filter(row => samePart(row.project, row.projectId, charge.project, charge.projectId) &&
+      samePart(row.task, row.taskId, charge.task, charge.taskId));
+    if (matching.length > 1) throw new Error(`Multiple rows match ${chargeLabel(charge)}. Select a specific row in Current tasks.`);
+    return matching[0];
+  }
+
   function prepare(charges, days) {
     const rows = readRows();
     const reserved = new Set();
     return charges.flatMap((charge, chargeIndex) => {
       const entries = days.filter(day => day.allocations[chargeIndex] > 0);
       if (!entries.length) return [];
-      const projectMatches = row => samePart(row.project, row.projectId, charge.project, charge.projectId);
-      const identical = rows.filter(row => projectMatches(row) && samePart(row.task, row.taskId, charge.task, charge.taskId));
-      if (identical.length > 1 || identical.some(row => reserved.has(row.id))) {
-        throw new Error(`More than one selection points to the same charge or row for ${chargeLabel(charge)}. Review duplicates in Unanet.`);
+      const existing = existingRow(rows, charge);
+      if (existing && reserved.has(existing.id)) {
+        throw new Error(`More than one selection points to the same row for ${selectionLabel(charge)}. Review the selected tasks.`);
       }
-      const existing = identical[0];
-      const staged = rows.find(row => !reserved.has(row.id) && projectMatches(row) && !row.task &&
+      const staged = existing ? undefined : rows.find(row => !reserved.has(row.id) &&
+        samePart(row.project, row.projectId, charge.project, charge.projectId) && !row.task &&
         !hasKey(row.taskId) && !rowHasHours(row) && widget(row.taskField));
-      const empty = rows.find(row => !reserved.has(row.id) && !row.project && !row.task &&
+      const empty = existing || staged ? undefined : rows.find(row => !reserved.has(row.id) && !row.project && !row.task &&
         !hasKey(row.projectId) && !hasKey(row.taskId) && !rowHasHours(row) && widget(row.projectField));
       const row = existing ?? staged ?? empty;
       if (!row) throw new Error(`Add an empty row using Unanet’s Add Rows control for ${chargeLabel(charge)}, then preview again.`);
@@ -282,9 +308,9 @@
       const cells = entries.map(day => {
         const field = document.getElementById(`d_${row.id}_${day.index}`);
         if (!field || !row.element.contains(field) || field.disabled || field.readOnly || field.type !== 'text' || !field.getClientRects().length) {
-          throw new Error(`${day.label} is unavailable for ${chargeLabel(charge)}.`);
+          throw new Error(`${day.label} is unavailable for ${selectionLabel(charge)}.`);
         }
-        if (occupied(field.value)) throw new Error(`${day.label} already has hours for ${chargeLabel(charge)}. Existing hours are protected.`);
+        if (occupied(field.value)) throw new Error(`${day.label} already has hours for ${selectionLabel(charge)}. Existing hours are protected.`);
         return { field, before: field.value, units: day.allocations[chargeIndex] };
       });
       return [{ row, charge, cells, selectProject: !existing && !staged, selectTask: !existing }];
@@ -346,7 +372,7 @@
           touched.push(cell);
           setHours(cell.field, entered);
           if (hoursUnits(cell.field.value) !== cell.units || !cell.field.isConnected) {
-            throw new Error('Unanet changed or rejected an hour entry. Check the allowed increment and the native row.');
+            throw new Error('Unanet changed or rejected an hour entry. Check the corresponding row in Unanet.');
           }
         }
       }
@@ -489,7 +515,7 @@
     console.warn('Timesheet Helper could not migrate legacy charge history.', error);
   }
 
-  let tab = edit ? 'Search' : 'History';
+  let tab = edit ? 'Current tasks' : 'History';
   let query = '';
   let projectScope = '';
   let nativeResults = [];
@@ -533,6 +559,7 @@
   function recordList() {
     const saved = state();
     const combined = new Map();
+    const current = new Map();
     const add = (charge, extras = {}) => {
       const key = chargeKey(charge);
       combined.set(key, { key, ...combined.get(key), ...charge, ...extras });
@@ -542,23 +569,31 @@
       add(entry.charge, { count: dates.length, recent: Math.max(0, ...dates) });
     }
     for (const favorite of Object.values(saved.favorites)) add(favorite, { pinned: true });
-    for (const row of readRows()) {
-      if (row.project && row.task && hasKey(row.projectId) && hasKey(row.taskId)) {
-        const { project, task, projectId, taskId } = row;
-        add({ project, task, projectId, taskId });
-      }
+    for (const row of currentTaskRows()) {
+      const { key, project, task, projectId, taskId } = row;
+      add({ project, task, projectId, taskId });
+      if (!current.has(key)) current.set(key, []);
+      current.get(key).push(row);
     }
     for (const charge of nativeResults) add(charge);
-    return [...combined.values()];
+    return [...combined.values()].map(record => {
+      const rows = current.get(record.key) ?? [];
+      if (rows.length === 1) return { ...record, ...rows[0] };
+      return { ...record, chooseRow: rows.length > 1 };
+    });
   }
 
-  function chargeList(container, records, refresh) {
+  function chargeList(container, records, refresh, limit = 60) {
     const list = node('ul', '', 'charges');
-    for (const record of records.slice(0, 60)) {
-      const { key, project, task, projectId, taskId, pinned, count } = record;
+    for (const record of records.slice(0, limit)) {
+      const { key, project, task, projectId, taskId, pinned, count, targetRow, rowNumber, rowDetails, chooseRow } = record;
       const charge = { project, task, projectId, taskId };
+      const selectedCharge = { ...charge, targetRow, rowNumber, rowDetails };
+      const selectionKey = targetRow ? `row:${targetRow.id}:${key}` : key;
+      const selected = active.has(selectionKey);
       const details = node('div', '', 'details');
       details.append(node('strong', task), node('small', project + (count ? ` · ${count} ${count === 1 ? 'timesheet' : 'timesheets'}` : '')));
+      if (rowNumber) details.append(node('small', [`Row ${rowNumber}`, ...rowDetails.filter(Boolean)].join(' · ')));
       const pin = button(pinned ? '★' : '☆', () => {
         const saved = state();
         if (saved.favorites[key]) delete saved.favorites[key];
@@ -570,20 +605,45 @@
       pin.title = pinned ? 'Remove favorite' : 'Add favorite';
       pin.setAttribute('aria-pressed', String(Boolean(pinned)));
       pin.setAttribute('aria-label', `${pin.title} ${chargeLabel(charge)}`);
-      const select = button(active.has(key) ? 'Selected' : 'Select', () => {
-        if (active.has(key)) active.delete(key);
-        else active.set(key, charge);
+      const select = button(chooseRow ? 'Choose row' : selected ? 'Selected' : 'Select', () => {
+        if (chooseRow) {
+          navigate('Current tasks');
+          return;
+        }
+        if (selected) active.delete(selectionKey);
+        else {
+          if (targetRow) active.delete(key);
+          active.set(selectionKey, selectedCharge);
+        }
         refresh();
         container.querySelectorAll('.pick')[records.indexOf(record)]?.focus();
       }, 'pick');
-      select.setAttribute('aria-pressed', String(active.has(key)));
-      select.setAttribute('aria-label', `${active.has(key) ? 'Deselect' : 'Select'} ${chargeLabel(charge)} for split`);
+      if (!chooseRow) select.setAttribute('aria-pressed', String(selected));
+      const verb = chooseRow ? 'Choose a row for' : selected ? 'Deselect' : 'Select';
+      select.setAttribute('aria-label', `${verb} ${selectionLabel(selectedCharge)} for split`);
       const item = node('li');
       item.append(details, pin, select);
       list.append(item);
     }
     container.replaceChildren(list);
-    if (records.length > 60) container.append(node('p', 'Showing 60 results. Refine your search to narrow the list.', 'muted'));
+    if (records.length > limit) container.append(node('p', `Showing ${limit} results. Refine your search to narrow the list.`, 'muted'));
+  }
+
+  function renderCurrentTasks() {
+    const results = node('div');
+    const next = button('Split selected tasks', () => navigate('Split'), 'primary');
+    const show = () => {
+      const favorites = state().favorites;
+      const rows = currentTaskRows().map(row => ({ ...row, pinned: Boolean(favorites[row.key]) }));
+      chargeList(results, rows, show, rows.length);
+      if (!rows.length) results.append(node('p', 'Select a project and task in Unanet, then refresh the rows.', 'muted'));
+      next.disabled = !active.size;
+      updateSplitCount();
+    };
+    const actions = node('div', '', 'actions');
+    actions.append(next, button('Refresh rows', show));
+    body.append(actions, results);
+    show();
   }
 
   function renderSearch() {
@@ -721,7 +781,7 @@
     const rows = node('tbody');
     charges.forEach((charge, index) => {
       const row = node('tr');
-      const name = node('th', chargeLabel(charge));
+      const name = node('th', selectionLabel(charge));
       name.scope = 'row';
       row.append(name);
       const amounts = plan.map(day => day.allocations[index]);
@@ -760,36 +820,33 @@
         render();
         body.querySelector('button')?.focus();
       });
-      remove.setAttribute('aria-label', `Remove ${chargeLabel(charge)} from split`);
-      item.append(node('span', chargeLabel(charge), 'details'), remove);
+      remove.setAttribute('aria-label', `Remove ${selectionLabel(charge)} from split`);
+      item.append(node('span', selectionLabel(charge), 'details'), remove);
       selected.append(item);
     }
     const dates = node('div', '', 'dates');
+    const hourFields = [];
     for (const day of days) {
       const input = node('input');
-      input.type = 'text';
+      input.type = 'number';
       input.inputMode = 'decimal';
+      input.min = '0';
+      input.max = '24';
+      input.step = String(QUARTER_HOUR / 100);
       input.value = draft.get(day.index) ?? '';
       const label = controlLabel(day.label, input, '');
       label.append(input);
       input.addEventListener('input', () => { draft.set(day.index, input.value); clearPreview(); });
       dates.append(label);
+      hourFields.push(input);
     }
-    const increment = node('select');
-    increment.append(new Option('Select increment', ''));
-    for (const units of [1, 5, 10, 15, 25, 50, 100]) increment.append(new Option(formatHours(units), String(units)));
-    increment.value = state().increment;
-    increment.addEventListener('change', () => {
-      const saved = state();
-      saved.increment = increment.value;
-      GM_setValue(storeKey, saved);
-      clearPreview();
-    });
     const preview = button('Preview split', () => {
       clearPreview();
       try {
         if (!days.length) throw new Error('The native date columns could not be verified.');
-        const proposed = splitHours(days.map(day => ({ ...day, hours: draft.get(day.index) })), charges.length, +increment.value);
+        const invalid = hourFields.findIndex(field => field.validity.badInput);
+        if (invalid >= 0) throw new Error(`Enter a number for ${days[invalid].label}.`);
+        const proposed = splitHours(days.map(day => ({ ...day, hours: draft.get(day.index) })), charges.length);
         if (!proposed.length) throw new Error('Enter hours for at least one day.');
         renderMatrix(matrix, charges, proposed);
         prepare(charges, proposed);
@@ -833,9 +890,9 @@
     const actions = node('div', '', 'actions');
     actions.append(preview, apply);
     fields.append(node('h3', 'Selected charges'), selected);
-    if (!charges.length) fields.append(node('p', 'Select charges from Search, Favorites, Recent, or Most Used.', 'muted'));
-    fields.append(node('h3', 'Hours to allocate by day'), dates, controlLabel('Unanet hour increment', increment), increment,
-      node('p', 'Choose the increment your timesheet accepts. Blank days are skipped.', 'muted'), actions, matrix);
+    if (!charges.length) fields.append(node('p', 'Choose tasks from Current tasks or Search to start a split.', 'muted'));
+    fields.append(node('h3', 'Hours to allocate by day'),
+      node('p', 'Enter hours in 0.25-hour steps, such as 0.50, 0.75, or 1.00. Leave unused days blank.', 'muted'), dates, actions, matrix);
     body.append(fields);
   }
 
@@ -849,7 +906,7 @@
     body.replaceChildren();
     navigation.hidden = !edit;
     if (edit) {
-      for (const name of ['Search', 'Favorites', 'Recent', 'Most Used', 'Split']) {
+      for (const name of ['Current tasks', 'Search', 'Favorites', 'Recent', 'Most Used', 'Split']) {
         const control = button(name, () => navigate(name));
         control.setAttribute('aria-pressed', String(tab === name));
         control.dataset.section = name;
@@ -857,7 +914,8 @@
       }
     }
     updateSplitCount();
-    if (tab === 'Search') renderSearch();
+    if (tab === 'Current tasks') renderCurrentTasks();
+    else if (tab === 'Search') renderSearch();
     else if (tab === 'Split') renderSplit();
     else if (tab === 'History') renderHistory();
     else renderSaved();
