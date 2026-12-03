@@ -1,53 +1,55 @@
 // ==UserScript==
 // @name         Timesheet Helper
 // @namespace    burnsmcd.timesheet-helper
-// @version      0.1.3
+// @version      0.1.4
 // @description  Find and reuse Unanet charges and preview daily hour splits.
-// @match        https://tsheet.burnsmcd.com/action/home*
-// @match        https://tsheet.burnsmcd.com/action/time/edit*
-// @match        https://tsheet.burnsmcd.com/action/time/view*
+// @match        https://tsheet.burnsmcd.com/action/*
 // @run-at       document-idle
 // @noframes
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // ==/UserScript==
 
 (() => {
   'use strict';
 
-  const VERSION = '0.1.3';
+  const VERSION = '0.1.4';
   const QUARTER_HOUR = 25;
+  const { origin, pathname, searchParams } = new URL(location.href);
+  if (origin !== 'https://tsheet.burnsmcd.com' || !pathname.startsWith('/action/')) return;
+
   const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
   const folded = value => clean(value).toLocaleLowerCase('en-US');
   const nameKey = value => (folded(value).normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ');
   const title = clean(document.getElementById('page-title')?.textContent);
+  const editRoute = pathname === '/action/time/edit';
+  const viewRoute = ['/action/time/view', '/action/time/view/review'].includes(pathname);
   // Edit headings put the surname first and omit the employee number shown on read-only sheets.
-  const timesheetHeading = title.match(/\bTimesheet for\s+(.+?)\s+(?:\((\d+)\)\s+)?\(\d{1,2}\/\d{1,2}\/\d{4}\b/i);
+  const timesheetHeading = editRoute || viewRoute
+    ? title.match(/\bTimesheet for\s+(.+?)\s+(?:\((\d+)\)\s+)?\(\d{1,2}\/\d{1,2}\/\d{4}\b/i) : null;
   const employeeNumber = timesheetHeading?.[2];
-  const dateRange = [...title.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)];
-  const sheet = new URL(location.href).searchParams.get('timesheetkey');
-  const dashboard = location.pathname === '/action/home' && /\bDashboard\b/i.test(title);
-  const edit = location.pathname === '/action/time/edit';
-  const view = ['/action/time/view', '/action/time/view/review'].includes(location.pathname);
-  if (!dashboard && (!timesheetHeading || dateRange.length !== 2 || !/^\d+$/.test(sheet ?? '') || (!edit && !view))) return;
-
-  const account = dashboard ? undefined : [...document.querySelectorAll('#page-footer a')]
+  const dateRange = timesheetHeading ? [...title.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)] : [];
+  const sheet = searchParams.get('timesheetkey');
+  const account = [...document.querySelectorAll('#page-footer a')]
     .flatMap(link => [link.textContent, link.title, link.getAttribute('aria-label')])
     .map(value => clean(value).match(/\bLogged in as\s+(.+?)\s+\(([^()\s]+)\)/i))
     .find(Boolean);
-  const ownSheet = account && nameKey(timesheetHeading[1]) === nameKey(account[1]);
+  const ownSheet = timesheetHeading && account && nameKey(timesheetHeading[1]) === nameKey(account[1]);
   const owner = ownSheet ? `account.${folded(account[2])}` : employeeNumber;
-  if (!dashboard && !owner) return;
+  const hasSheet = Boolean(owner && dateRange.length === 2 && /^\d+$/.test(sheet ?? ''));
+  const edit = editRoute && hasSheet;
+  const view = viewRoute && hasSheet;
+  if (!hasSheet && !account && !document.getElementById('my-account')) return;
 
-  const $page = unsafeWindow.jQuery;
   const storeKey = `timesheet-helper.v1.${owner}`;
   const blankState = { favorites: {}, usage: {} };
   const active = new Map();
   const draft = new Map();
   const titleDate = ([, month, day, year]) => Date.UTC(+year, +month - 1, +day);
-  const rangeStart = dashboard ? null : titleDate(dateRange[0]);
-  const rangeEnd = dashboard ? null : titleDate(dateRange[1]);
+  const rangeStart = hasSheet ? titleDate(dateRange[0]) : null;
+  const rangeEnd = hasSheet ? titleDate(dateRange[1]) : null;
   const dayLength = 86_400_000;
 
   const chargeKey = ({ project, task }) => JSON.stringify([folded(project), folded(task)]);
@@ -63,7 +65,7 @@
   }
 
   function migrateLegacyStorage() {
-    if (!ownSheet || !employeeNumber) return;
+    if (!hasSheet || !ownSheet || !employeeNumber) return;
     const saved = state();
     if (saved.migratedEmployee === employeeNumber) return;
     const legacy = GM_getValue(`timesheet-helper.v1.${employeeNumber}`, null);
@@ -187,7 +189,10 @@
     });
   }
 
+  const nativePage = () => typeof unsafeWindow === 'undefined' ? undefined : unsafeWindow;
+
   function widget(input) {
+    const $page = nativePage()?.jQuery;
     if (!$page || !input?.isConnected || input.disabled || input.readOnly) return null;
     const picker = $page(input);
     if (typeof picker.autocomplete !== 'function') return null;
@@ -213,7 +218,7 @@
   }
 
   const optionTexts = option => typeof option === 'string'
-    ? [clean(option)] : [clean(option?.label), clean(option?.value)].filter(Boolean);
+    ? [clean(option)] : [clean(option?.name), clean(option?.label), clean(option?.value)].filter(Boolean);
 
   function codeOf(label) {
     const code = clean(label).split(' ')[0];
@@ -226,10 +231,15 @@
     return Boolean(code) && folded(code) === folded(codeOf(right));
   }
 
-  async function findOption(input, label) {
+  async function findOption(input, label, expectedId) {
     const code = codeOf(label);
-    for (const term of new Set([code || label, label])) {
+    for (const term of new Set([label, code || label])) {
       const items = await lookUp(input, term);
+      if (hasKey(expectedId)) {
+        const keyed = items.find(option => clean(option?.key) === expectedId);
+        if (keyed) return keyed;
+        continue;
+      }
       const exact = items.filter(option => optionTexts(option).some(text => folded(text) === folded(label)));
       if (exact.length === 1) return exact[0];
       const coded = items.filter(option => optionTexts(option).some(text => matchesName(text, label)));
@@ -240,14 +250,14 @@
 
   async function chooseNative(input, idField, label, expectedId) {
     const initial = [input.value, idField.value];
-    const raw = await findOption(input, label);
+    const raw = await findOption(input, label, expectedId);
     const item = typeof raw === 'string' ? { label: raw, value: raw } : raw;
     const instance = widget(input);
     if (!instance || initial[0] !== input.value || initial[1] !== idField.value || !idField.isConnected) {
       throw new Error('A project or task field changed during Apply. Preview the split again.');
     }
     input.focus({ preventScroll: true });
-    const event = $page.Event('menuselect');
+    const event = nativePage().jQuery.Event('menuselect');
     if (instance._trigger('select', event, { item }) && item.value != null) instance._value(item.value);
     instance.term = instance._value();
     instance.selectedItem = item;
@@ -274,26 +284,51 @@
   }
 
   function existingRow(rows, charge) {
-    if (charge.targetRow) {
-      const selected = rows.find(row => row.element === charge.targetRow && row.projectId === charge.projectId &&
-        row.taskId === charge.taskId && row.project === charge.project && row.task === charge.task);
-      const details = selected && nativeRowDetails(selected.id);
-      if (!details || charge.rowDetails.some((value, index) => value !== details[index])) {
-        throw new Error(`${selectionLabel(charge)} changed in Unanet. Remove it from the split and select the current row again.`);
-      }
-      return selected;
-    }
     const matching = rows.filter(row => samePart(row.project, row.projectId, charge.project, charge.projectId) &&
       samePart(row.task, row.taskId, charge.task, charge.taskId));
+    const selected = matching.find(row => row.element === charge.targetRow);
+    if (selected) return selected;
+    if (matching.length > 1 && charge.rowDetails) {
+      const equivalent = matching.filter(row => nativeRowDetails(row.id).every((value, index) => value === charge.rowDetails[index]));
+      if (equivalent.length === 1) return equivalent[0];
+    }
     if (matching.length > 1) throw new Error(`Multiple rows match ${chargeLabel(charge)}. Select a specific row in Current tasks.`);
     return matching[0];
+  }
+
+  function plannedCells(row, charge, entries) {
+    return entries.map(({ day, units }) => {
+      const field = document.getElementById(`d_${row.id}_${day.index}`);
+      if (!field || !row.element.contains(field) || field.disabled || field.readOnly || field.type !== 'text' || !field.getClientRects().length) {
+        throw new Error(`${day.label} is unavailable for ${chargeLabel(charge)}.`);
+      }
+      if (occupied(field.value)) throw new Error(`${day.label} already has hours for ${chargeLabel(charge)}. Existing hours are protected.`);
+      return { field, before: field.value, units };
+    });
+  }
+
+  function addNativeRow() {
+    const page = nativePage();
+    const count = document.getElementById('addRowNum');
+    if (!count || typeof page?.addTimeRow !== 'function') throw new Error('Unanet’s Add a row control is unavailable on this timesheet.');
+    const before = new Set(readRows().map(row => row.element));
+    const previousCount = count.value;
+    count.value = '1';
+    try {
+      page.addTimeRow(count);
+    } finally {
+      count.value = previousCount;
+    }
+    const added = readRows().filter(row => !before.has(row.element));
+    if (added.length !== 1) throw new Error('Unanet did not create the expected blank row.');
+    return added[0];
   }
 
   function prepare(charges, days) {
     const rows = readRows();
     const reserved = new Set();
     return charges.flatMap((charge, chargeIndex) => {
-      const entries = days.filter(day => day.allocations[chargeIndex] > 0);
+      const entries = days.flatMap(day => day.allocations[chargeIndex] > 0 ? [{ day, units: day.allocations[chargeIndex] }] : []);
       if (!entries.length) return [];
       const existing = existingRow(rows, charge);
       if (existing && reserved.has(existing.id)) {
@@ -305,17 +340,9 @@
       const empty = existing || staged ? undefined : rows.find(row => !reserved.has(row.id) && !row.project && !row.task &&
         !hasKey(row.projectId) && !hasKey(row.taskId) && !rowHasHours(row) && widget(row.projectField));
       const row = existing ?? staged ?? empty;
-      if (!row) throw new Error(`Add an empty row using Unanet’s Add Rows control for ${chargeLabel(charge)}, then preview again.`);
-      reserved.add(row.id);
-      const cells = entries.map(day => {
-        const field = document.getElementById(`d_${row.id}_${day.index}`);
-        if (!field || !row.element.contains(field) || field.disabled || field.readOnly || field.type !== 'text' || !field.getClientRects().length) {
-          throw new Error(`${day.label} is unavailable for ${selectionLabel(charge)}.`);
-        }
-        if (occupied(field.value)) throw new Error(`${day.label} already has hours for ${selectionLabel(charge)}. Existing hours are protected.`);
-        return { field, before: field.value, units: day.allocations[chargeIndex] };
-      });
-      return [{ row, charge, cells, selectProject: !existing && !staged, selectTask: !existing }];
+      if (row) reserved.add(row.id);
+      const cells = existing ? plannedCells(existing, charge, entries) : [];
+      return [{ row, charge, entries, cells, selectProject: !existing && !staged, selectTask: !existing }];
     });
   }
 
@@ -348,7 +375,12 @@
     let selecting = false;
     try {
       for (const assignment of assignments) {
-        const { row, charge, selectProject, selectTask } = assignment;
+        const { charge, selectProject, selectTask, entries } = assignment;
+        if (!assignment.row) {
+          selecting = true;
+          assignment.row = addNativeRow();
+        }
+        const { row } = assignment;
         if (!row.element.isConnected || row.projectId !== row.projectKey.value || row.taskId !== row.taskKey.value ||
           row.project !== clean(row.projectField.value) || row.task !== clean(row.taskField.value)) {
           throw new Error('A project or task changed. Preview the split again.');
@@ -362,6 +394,7 @@
         if (selectTask) {
           selecting = true;
           await chooseNative(row.taskField, row.taskKey, charge.task, charge.taskId);
+          assignment.cells = plannedCells(row, charge, entries);
         }
         assignment.taskId = row.taskKey.value;
         assignment.taskName = row.taskField.value;
@@ -525,6 +558,10 @@
   let searchRun = 0;
   let busy = false;
 
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand(`Open Timesheet Helper (v${VERSION})`, () => showPanel(true));
+  }
+
   function message(text = '', type = '') {
     feedback.textContent = text;
     feedback.dataset.type = type;
@@ -649,6 +686,28 @@
     show();
   }
 
+  async function searchCatalog(term) {
+    let projects = nativePage()?.projects;
+    if (!Array.isArray(projects)) {
+      const field = readRows().map(row => row.projectField).find(input => widget(input));
+      if (!field) throw new Error('Unanet’s project catalog is unavailable on this timesheet.');
+      const byName = await lookUp(field, term);
+      const firstPage = await lookUp(field, '%');
+      projects = [...new Map([...byName, ...firstPage].map(project => [project?.key, project])).values()];
+    }
+    const words = folded(term).split(' ');
+    return projects.flatMap(project => {
+      const projectId = clean(project?.key);
+      if (!project?.istimeallowed || !hasKey(projectId) || !Array.isArray(project.tasks)) return [];
+      return project.tasks.flatMap(task => {
+        const taskId = clean(task?.key);
+        const name = folded(`${project.name} ${task?.name}`);
+        return task?.istimeallowed && hasKey(taskId) && words.every(word => name.includes(word))
+          ? [{ project: clean(project.name), task: clean(task.name), projectId, taskId }] : [];
+      });
+    });
+  }
+
   function renderSearch() {
     const search = node('input', '', 'wide');
     search.type = 'search';
@@ -667,14 +726,14 @@
     scope.value = scopes.has(projectScope) ? projectScope : '';
     projectScope = scope.value;
     const results = node('div');
-    const hint = node('p', 'To look up tasks for another project, choose that project in an empty Unanet row, then refresh the project list.', 'muted');
+    const hint = node('p', 'Search Unanet to find tasks you can charge to, including tasks that have no row yet.', 'muted');
     const show = () => {
       const words = folded(query).split(' ').filter(Boolean);
       const scoped = scopes.get(projectScope);
+      const nativeMatches = new Set(nativeResults.map(chargeKey));
       const records = recordList().filter(record => {
-        const nativeMatch = nativeResults.some(charge => chargeKey(charge) === record.key);
         const match = words.every(word => folded(`${record.project} ${record.task}`).includes(word));
-        return (!scoped || matchesName(record.project, scoped.project)) && (nativeMatch || match);
+        return (!scoped || matchesName(record.project, scoped.project)) && (nativeMatches.has(record.key) || match);
       }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
         (b.count ?? 0) - (a.count ?? 0) || (b.recent ?? 0) - (a.recent ?? 0) || a.task.localeCompare(b.task));
       chargeList(results, records, show);
@@ -683,33 +742,38 @@
     };
     const searchNative = async () => {
       const row = scopes.get(projectScope);
-      if (!row || !clean(query)) {
-        message('Choose a project and enter part of a task code or name.', 'warning');
-        return;
-      }
+      const term = clean(query);
+      if (!term) return;
       const requested = ++searchRun;
       find.disabled = true;
       message('Searching Unanet…', 'busy');
       try {
-        const items = await lookUp(row.taskField, clean(query));
-        if (requested !== searchRun) return;
-        if (!row.element.isConnected || row.projectKey.value !== row.projectId) {
-          throw new Error('The project changed in Unanet. Refresh the project list and search again.');
+        let charges;
+        if (row) {
+          const items = await lookUp(row.taskField, term);
+          if (!row.element.isConnected || row.projectKey.value !== row.projectId) {
+            throw new Error('The project changed in Unanet. Refresh the project list and search again.');
+          }
+          charges = items.flatMap(item => {
+            const [task] = optionTexts(item);
+            const taskId = clean(item?.key);
+            return task && hasKey(taskId) ? [{ project: row.project, task, projectId: row.projectId, taskId }] : [];
+          });
+        } else {
+          charges = await searchCatalog(term);
         }
-        nativeResults = items.flatMap(item => {
-          const [label] = optionTexts(item);
-          return label ? [{ project: row.project, task: label, projectId: row.projectId }] : [];
-        });
+        if (requested !== searchRun) return;
+        nativeResults = charges;
         show();
         message(nativeResults.length ? '' : 'Unanet returned no tasks for that search. Try a shorter code or name.');
       } catch (error) {
         if (requested === searchRun) message(error.message, 'error');
       } finally {
-        if (requested === searchRun) find.disabled = !projectScope;
+        if (requested === searchRun) find.disabled = !clean(query);
       }
     };
     const find = button('Search Unanet', searchNative);
-    find.disabled = !projectScope;
+    find.disabled = !clean(query);
     const refresh = button('Refresh projects', () => {
       searchRun++;
       nativeResults = [];
@@ -720,7 +784,7 @@
     const reset = () => {
       searchRun++;
       nativeResults = [];
-      find.disabled = !projectScope;
+      find.disabled = !clean(query);
       message();
       show();
     };
@@ -770,7 +834,7 @@
     if (!charges.length) body.append(node('p', 'No project/task rows with recorded hours were found on this page.', 'muted'));
   }
 
-  function renderDashboard() {
+  function renderTimesheetLink() {
     const current = node('a', 'Open current timesheet', 'primary');
     current.href = '/action/time/current';
     body.append(node('p', 'Open your timesheet in Edit mode to select tasks and split hours.', 'muted'), current);
@@ -858,10 +922,12 @@
         const proposed = splitHours(days.map(day => ({ ...day, hours: draft.get(day.index) })), charges.length);
         if (!proposed.length) throw new Error('Enter hours for at least one day.');
         renderMatrix(matrix, charges, proposed);
-        prepare(charges, proposed);
+        const missing = prepare(charges, proposed).filter(assignment => assignment.selectTask).length;
         plan = proposed;
         apply.disabled = false;
-        message('Preview ready. Apply fills the open form for your review.');
+        message(missing
+          ? `Apply will add ${missing} missing ${missing === 1 ? 'charge' : 'charges'} and fill hours for review.`
+          : 'Preview ready. Apply fills the open form for your review.');
       } catch (error) {
         message(error.message, 'warning');
       }
@@ -914,8 +980,8 @@
     navigation.replaceChildren();
     body.replaceChildren();
     navigation.hidden = !edit;
-    if (dashboard) {
-      renderDashboard();
+    if (!edit && !view) {
+      renderTimesheetLink();
       return;
     }
     if (edit) {
