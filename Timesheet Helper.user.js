@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         Timesheet Helper
 // @namespace    burnsmcd.timesheet-helper
-// @version      0.1.2
+// @version      0.1.3
 // @description  Find and reuse Unanet charges and preview daily hour splits.
+// @match        https://tsheet.burnsmcd.com/action/home*
 // @match        https://tsheet.burnsmcd.com/action/time/edit*
 // @match        https://tsheet.burnsmcd.com/action/time/view*
 // @run-at       document-idle
@@ -15,7 +16,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.1.2';
+  const VERSION = '0.1.3';
   const QUARTER_HOUR = 25;
   const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
   const folded = value => clean(value).toLocaleLowerCase('en-US');
@@ -26,17 +27,18 @@
   const employeeNumber = timesheetHeading?.[2];
   const dateRange = [...title.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)];
   const sheet = new URL(location.href).searchParams.get('timesheetkey');
+  const dashboard = location.pathname === '/action/home' && /\bDashboard\b/i.test(title);
   const edit = location.pathname === '/action/time/edit';
   const view = ['/action/time/view', '/action/time/view/review'].includes(location.pathname);
-  if (!timesheetHeading || dateRange.length !== 2 || !/^\d+$/.test(sheet ?? '') || (!edit && !view)) return;
+  if (!dashboard && (!timesheetHeading || dateRange.length !== 2 || !/^\d+$/.test(sheet ?? '') || (!edit && !view))) return;
 
-  const account = [...document.querySelectorAll('#page-footer a')]
+  const account = dashboard ? undefined : [...document.querySelectorAll('#page-footer a')]
     .flatMap(link => [link.textContent, link.title, link.getAttribute('aria-label')])
     .map(value => clean(value).match(/\bLogged in as\s+(.+?)\s+\(([^()\s]+)\)/i))
     .find(Boolean);
   const ownSheet = account && nameKey(timesheetHeading[1]) === nameKey(account[1]);
   const owner = ownSheet ? `account.${folded(account[2])}` : employeeNumber;
-  if (!owner) return;
+  if (!dashboard && !owner) return;
 
   const $page = unsafeWindow.jQuery;
   const storeKey = `timesheet-helper.v1.${owner}`;
@@ -44,8 +46,8 @@
   const active = new Map();
   const draft = new Map();
   const titleDate = ([, month, day, year]) => Date.UTC(+year, +month - 1, +day);
-  const rangeStart = titleDate(dateRange[0]);
-  const rangeEnd = titleDate(dateRange[1]);
+  const rangeStart = dashboard ? null : titleDate(dateRange[0]);
+  const rangeEnd = dashboard ? null : titleDate(dateRange[1]);
   const dayLength = 86_400_000;
 
   const chargeKey = ({ project, task }) => JSON.stringify([folded(project), folded(task)]);
@@ -409,10 +411,11 @@
     button,input,select {font:inherit}
     button {cursor:pointer; border:1px solid var(--smoke); border-radius:6px; background:white; color:var(--midnight); padding:6px 10px; min-height:32px}
     button:hover:not(:disabled) {border-color:var(--sapphire); color:var(--sapphire)}
-    button:focus-visible,input:focus-visible,select:focus-visible {outline:2px solid var(--sapphire); outline-offset:2px}
+    button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible {outline:2px solid var(--sapphire); outline-offset:2px}
     button:disabled {opacity:.58; cursor:default}
     .primary {background:var(--electric); border-color:var(--electric); color:white; font-weight:650}
     .primary:hover:not(:disabled) {background:var(--sapphire); color:white}
+    a.primary {display:inline-block; border-radius:6px; padding:6px 10px; text-decoration:none}
     .launch {display:flex; align-items:center; gap:9px; background:var(--midnight); color:white; border-color:var(--midnight); box-shadow:0 4px 18px #002D5933; padding:9px 12px}
     .launch:hover:not(:disabled) {background:var(--sapphire); color:white}
     .mark {display:inline-flex; color:var(--safety-neon)} .mark svg {height:18px; width:18px}
@@ -767,6 +770,12 @@
     if (!charges.length) body.append(node('p', 'No project/task rows with recorded hours were found on this page.', 'muted'));
   }
 
+  function renderDashboard() {
+    const current = node('a', 'Open current timesheet', 'primary');
+    current.href = '/action/time/current';
+    body.append(node('p', 'Open your timesheet in Edit mode to select tasks and split hours.', 'muted'), current);
+  }
+
   const formatHours = units => (units / 100).toFixed(2);
 
   function renderMatrix(output, charges, plan) {
@@ -905,6 +914,10 @@
     navigation.replaceChildren();
     body.replaceChildren();
     navigation.hidden = !edit;
+    if (dashboard) {
+      renderDashboard();
+      return;
+    }
     if (edit) {
       for (const name of ['Current tasks', 'Search', 'Favorites', 'Recent', 'Most Used', 'Split']) {
         const control = button(name, () => navigate(name));

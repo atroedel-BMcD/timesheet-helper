@@ -51,7 +51,7 @@ function descendants(root, predicate) {
   return root.children.flatMap(child => [...(predicate(child) ? [child] : []), ...descendants(child, predicate)]);
 }
 
-function load({ route = 'edit', heading, store = new Map(), account = 'Example A. User (example)', grid }) {
+function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, heading, store = new Map(), account = 'Example A. User (example)', grid }) {
   const body = element();
   const footer = { textContent: `Licensed and logged in as ${account}`, getAttribute: () => null };
   const document = {
@@ -63,7 +63,7 @@ function load({ route = 'edit', heading, store = new Map(), account = 'Example A
   };
   runInNewContext(script, {
     document,
-    location: new URL(`https://tsheet.burnsmcd.com/action/time/${route}?timesheetkey=21`),
+    location: new URL(url, 'https://tsheet.burnsmcd.com'),
     URL,
     Event,
     unsafeWindow: {},
@@ -104,6 +104,18 @@ test('other employees’ history does not migrate to the signed-in account', () 
 
 test('launcher skips pages without a timesheet heading', () => {
   assert.equal(load({ heading: 'Unanet – Dashboard' }), undefined);
+});
+
+test('dashboard loads without a timesheet ID and links to the native current timesheet', () => {
+  assert.match(script, /^\/\/ @match\s+https:\/\/tsheet\.burnsmcd\.com\/action\/home\*$/m);
+  const store = new Map();
+  const root = load({ url: '/action/home', heading: 'Unanet – Dashboard', store }).shadowRoot;
+  root.querySelectorAll('button').find(button => button.textContent === 'Timesheet Helper').click();
+  const link = descendants(root, child => child.tagName === 'A')[0];
+  assert.equal(link.textContent, 'Open current timesheet');
+  assert.equal(link.href, '/action/time/current');
+  assert.equal(store.size, 0);
+  assert.equal(load({ url: '/action/home', heading: 'Unanet – Sign in' }), undefined);
 });
 
 function loadEditGrid() {
