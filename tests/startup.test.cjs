@@ -32,12 +32,30 @@ function element(tag = 'div') {
     click() { if (!this.disabled) return this.dispatchEvent(new Event('click')); },
     focus() {},
     blur() {},
-    append(...children) { this.children.push(...children); },
+    append(...children) {
+      for (const child of children) {
+        if (child.parentNode) child.parentNode.children.splice(child.parentNode.children.indexOf(child), 1);
+        this.children.push(child);
+        child.parentNode = this;
+      }
+    },
     prepend(child) { this.children.unshift(child); },
     replaceChildren(...children) { this.children = children; },
+    before(child) {
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 0, child);
+      child.parentNode = this.parentNode;
+    },
     cloneNode() { return { ...this }; },
     setAttribute(name, value) { this.attributes[name] = value; },
+    getAttribute(name) { return this.attributes[name] ?? null; },
     attachShadow() { return this.shadowRoot = element(); },
+    closest(selector) {
+      for (let candidate = this; candidate; candidate = candidate.parentNode) {
+        if (selector === 'form#time' && candidate.tagName === 'FORM' && candidate.id === 'time') return candidate;
+        if (selector === 'tr, li' && ['TR', 'LI'].includes(candidate.tagName)) return candidate;
+      }
+      return null;
+    },
     querySelectorAll(selector) {
       const predicates = {
         button: child => child.tagName === 'BUTTON',
@@ -50,7 +68,11 @@ function element(tag = 'div') {
         'tr[id^="r"]': child => child.tagName === 'TR' && child.id?.startsWith('r'),
         'th[id^="_t_date_"]': child => child.tagName === 'TH' && child.id?.startsWith('_t_date_')
       };
-      return descendants(this, predicates[selector] ?? (() => false));
+      return descendants(this, predicates[selector] ?? (child => selector.split(', ').some(part => {
+        if (part === 'a[href]') return child.tagName === 'A' && child.getAttribute('href') !== null;
+        const [tag, className] = part.split('.');
+        return child.tagName.toLowerCase() === tag && (!className || child.className === className);
+      })));
     },
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
     contains(child) { return descendants(this, candidate => candidate === child).length > 0; },
@@ -62,20 +84,28 @@ function descendants(root, predicate) {
   return root.children.flatMap(child => [...(predicate(child) ? [child] : []), ...descendants(child, predicate)]);
 }
 
-function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, heading, store = new Map(), account = 'Example A. User (example)', grid, page, menu = new Map() }) {
+function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, heading, store = new Map(), account = 'Example A. User (example)', grid, page, menu = new Map(), historyTable, request, documents, watch = new Map() }) {
   const body = element();
+  if (grid?.form) body.append(grid.form);
   const footer = { textContent: `Licensed and logged in as ${account}`, getAttribute: () => null };
   const document = {
     body,
     createElement: element,
     getElementById: id => id === 'page-title' ? { textContent: heading } : grid?.fields.get(id),
-    querySelector: selector => selector === 'form#time table#timesheet' ? grid?.table : null,
+    querySelector: selector => {
+      if (selector === 'form#time table#timesheet') return grid?.table;
+      if (selector === 'table.timesheet') return historyTable;
+      return null;
+    },
     querySelectorAll: selector => selector === '#page-footer a' && account ? [footer] : []
   };
   runInNewContext(script, {
     document,
     location: new URL(url, 'https://tsheet.burnsmcd.com'),
     URL,
+    AbortSignal,
+    fetch: request,
+    DOMParser: class { parseFromString(html) { return documents?.get(html); } },
     Event,
     setTimeout,
     clearTimeout,
@@ -83,7 +113,11 @@ function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, h
     Option: function (textContent, value) { return Object.assign(element('option'), { textContent, value }); },
     GM_registerMenuCommand: (label, handler) => { menu.set(label, handler); },
     GM_getValue: (key, fallback) => structuredClone(store.get(key) ?? fallback),
-    GM_setValue: (key, data) => { store.set(key, structuredClone(data)); }
+    GM_setValue: (key, data) => {
+      store.set(key, structuredClone(data));
+      watch.get(key)?.();
+    },
+    GM_addValueChangeListener: (key, change) => watch.set(key, change)
   });
   return body.children.find(child => child.id === 'burnsmcd-timesheet-helper');
 }
@@ -134,6 +168,133 @@ test('dashboard and project-save pages both register the launcher without a time
     assert.equal(link.href, '/action/time/current');
     assert.equal(store.size, 0);
   }
+});
+
+const editHeading = 'Time – Timesheet for User, Example A. (11/27/2026 - 12/4/2026)';
+const priorHeading = 'Time – Timesheet for Example A. User (90701) (11/20/2026 - 11/27/2026)';
+const priorPeriod = ['11/20/2026', '11/27/2026'];
+const priorKey = accountKey + '.period.' + Date.UTC(2026, 10, 20);
+
+function referenceGrid() {
+  const form = Object.assign(element('form'), { id: 'time' });
+  const table = element('table');
+  form.append(table);
+  return { form, table, fields: new Map() };
+}
+
+function readOnlyTable({ invalidTotal = false } = {}) {
+  const cell = (textContent, className) => Object.assign(element('td'), { textContent, className });
+  const table = element('table');
+  for (const [project, location, first, last, total] of [
+    ['111 Project A', 'Office', '1.25', '2.75', invalidTotal ? '5.00' : '4.00'],
+    ['', 'Field', '', '-0.50', '-0.50']
+  ]) {
+    const row = element('tr');
+    if (project) row.append(cell(project, 'project'));
+    row.append(cell('1.01 Task A', 'task'), cell(location, 'location'),
+      cell(first, 'weekday'), ...Array.from({ length: 6 }, (_, day) => cell('', day < 2 ? 'weekend' : 'weekday')),
+      cell(last, 'weekday'), cell(total, 'total'));
+    row.cells = row.children;
+    table.append(row);
+  }
+  table.rows = table.children;
+  return table;
+}
+
+function timesheetList(entries) {
+  const list = element();
+  for (const [href, dates] of entries) {
+    const row = element('tr');
+    const controls = element('td');
+    const link = element('a');
+    link.setAttribute('href', href);
+    controls.append(link);
+    row.append(controls, ...dates.map(textContent => Object.assign(element('td'), { textContent })));
+    row.cells = row.children;
+    list.append(row);
+  }
+  return list;
+}
+
+const reference = grid => grid.form.parentNode.children.find(child => child.tagName === 'ASIDE').shadowRoot;
+const tableValues = root => descendants(root, child => child.tagName === 'TD').map(child => child.textContent);
+const statusText = root => descendants(root, child => child.attributes.role === 'status')[0].textContent;
+const settleLookup = () => new Promise(resolve => setImmediate(resolve));
+
+test('Previous Week automatically loads the exact Unanet period as a read-only table', async () => {
+  const grid = referenceGrid();
+  const calls = [];
+  const href = '/action/time/view?timesheetkey=17';
+  const list = timesheetList([
+    ['/action/time/edit?timesheetkey=17', priorPeriod],
+    ['https://example.com/action/time/view?timesheetkey=17', priorPeriod],
+    ['/action/time/view?timesheetkey=21', priorPeriod],
+    ['/action/time/view?timesheetkey=18', ['11/13/2026', '11/20/2026']],
+    [href, priorPeriod]
+  ]);
+  const prior = { getElementById: () => ({ textContent: priorHeading }), querySelector: () => readOnlyTable() };
+  const documents = new Map([['/action/time/list', list], [href, prior]]);
+  const request = async (url, options) => {
+    assert.equal(options.credentials, 'same-origin');
+    const route = url.pathname + url.search;
+    calls.push(route);
+    return { ok: true, url: url.href, text: async () => route };
+  };
+  const store = new Map([[priorKey, [{ project: 'From import', task: 'Task', details: [], hours: [500, 0, 0, 0, 0, 0, 0, 0] }]]]);
+  load({ heading: editHeading, grid, request, documents, store });
+  await settleLookup();
+
+  const root = reference(grid);
+  assert.deepEqual(calls, ['/action/time/list', href]);
+  assert.equal(grid.table.parentNode, grid.form);
+  assert.equal(statusText(root), 'From Unanet');
+  assert.equal(tableValues(root).at(-1), '3.50');
+  assert.deepEqual(tableValues(root).filter(value => value !== '–' && value !== '0.00'),
+    ['1.25', '2.75', '4.00', '-0.50', '-0.50', '1.25', '2.25', '3.50']);
+  assert.deepEqual(descendants(root, child => child.tagName === 'TH').slice(0, 10).map(child => child.textContent),
+    ['Project / task', 'Fri PM', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri AM', 'Total']);
+  assert.equal(descendants(root, child => child.tagName === 'INPUT').length, 0);
+  assert.equal(descendants(root, child => child.tagName === 'A')[0].href, 'https://tsheet.burnsmcd.com' + href);
+  assert.equal(store.get(priorKey)[0].project, 'From import');
+});
+
+test('Import charges fills the exact prior period in an open edit tab when Unanet lookup fails', async () => {
+  const grid = referenceGrid();
+  const store = new Map([[accountKey + '.period.' + Date.UTC(2026, 10, 13), []]]);
+  const watch = new Map();
+  load({ heading: editHeading, grid, store, watch, request: async () => { throw new Error('offline'); } });
+  await settleLookup();
+  const root = reference(grid);
+  assert.match(statusText(root), /select Import charges/);
+
+  const launcher = load({ route: 'view', heading: priorHeading, historyTable: readOnlyTable(), store, watch });
+  launcher.shadowRoot.querySelectorAll('button').find(control => control.textContent === 'Timesheet Helper').click();
+  launcher.shadowRoot.querySelectorAll('button').find(control => control.textContent === 'Import charges').click();
+  assert.match(statusText(root), /Showing imported charges/);
+  assert.equal(tableValues(root).at(-1), '3.50');
+  assert.deepEqual(store.get(priorKey).map(charge => charge.details), [['Office'], ['Field']]);
+  assert.equal(Object.keys(store.get(accountKey).usage).length, 1);
+});
+
+test('Previous Week ignores owner-mismatched responses and preserves history import if totals fail verification', async () => {
+  const grid = referenceGrid();
+  const href = '/action/time/view?timesheetkey=17';
+  const otherEmployee = priorHeading.replace('Example A. User', 'Another Person');
+  const wrongOwner = { getElementById: () => ({ textContent: otherEmployee }), querySelector: () => readOnlyTable() };
+  const documents = new Map([['/action/time/list', timesheetList([[href, priorPeriod]])], [href, wrongOwner]]);
+  const request = async url => ({ ok: true, url: url.href, text: async () => url.pathname + url.search });
+  const store = new Map();
+  load({ heading: editHeading, grid, request, documents, store });
+  await settleLookup();
+  assert.match(statusText(reference(grid)), /Could not load this period/);
+  assert.equal(tableValues(reference(grid)).length, 0);
+
+  const launcher = load({ route: 'view', heading: priorHeading, historyTable: readOnlyTable({ invalidTotal: true }), store });
+  launcher.shadowRoot.querySelectorAll('button').find(control => control.textContent === 'Timesheet Helper').click();
+  launcher.shadowRoot.querySelectorAll('button').find(control => control.textContent === 'Import charges').click();
+  assert.match(statusText(launcher.shadowRoot), /Daily hours could not be verified/i);
+  assert.equal(store.has(priorKey), false);
+  assert.equal(Object.keys(store.get(accountKey).usage).length, 1);
 });
 
 function loadEditGrid({ native = false, blank = true, distinct = false } = {}) {
