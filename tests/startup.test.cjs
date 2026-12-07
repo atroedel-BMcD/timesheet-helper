@@ -84,7 +84,7 @@ function descendants(root, predicate) {
   return root.children.flatMap(child => [...(predicate(child) ? [child] : []), ...descendants(child, predicate)]);
 }
 
-function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, heading, store = new Map(), account = 'Example A. User (example)', grid, page, menu = new Map(), historyTable, request, documents, watch = new Map() }) {
+function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, heading, store = new Map(), account = 'Example A. User (example)', grid, page, pageEvents = new EventTarget(), menu = new Map(), historyTable, request, documents, watch = new Map() }) {
   const body = element();
   if (grid?.form) body.append(grid.form);
   const footer = { textContent: `Licensed and logged in as ${account}`, getAttribute: () => null };
@@ -101,6 +101,7 @@ function load({ route = 'edit', url = `/action/time/${route}?timesheetkey=21`, h
   };
   runInNewContext(script, {
     document,
+    window: pageEvents,
     location: new URL(url, 'https://tsheet.burnsmcd.com'),
     URL,
     AbortSignal,
@@ -172,8 +173,11 @@ test('dashboard and project-save pages both register the launcher without a time
 
 const editHeading = 'Time – Timesheet for User, Example A. (11/27/2026 - 12/4/2026)';
 const priorHeading = 'Time – Timesheet for Example A. User (90701) (11/20/2026 - 11/27/2026)';
+const nextHeading = 'Time – Timesheet for User, Example A. (12/4/2026 - 12/11/2026)';
 const priorPeriod = ['11/20/2026', '11/27/2026'];
 const priorKey = accountKey + '.period.' + Date.UTC(2026, 10, 20);
+const currentKey = accountKey + '.period.' + Date.UTC(2026, 10, 27);
+const currentEditKey = currentKey + '.edit';
 
 function referenceGrid() {
   const form = Object.assign(element('form'), { id: 'time' });
@@ -252,13 +256,13 @@ test('Previous Week automatically loads the exact Unanet period as a read-only t
   assert.deepEqual(tableValues(root).filter(value => value !== '–' && value !== '0.00'),
     ['1.25', '2.75', '4.00', '-0.50', '-0.50', '1.25', '2.25', '3.50']);
   assert.deepEqual(descendants(root, child => child.tagName === 'TH').slice(0, 10).map(child => child.textContent),
-    ['Project / task', 'Fri PM', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri AM', 'Total']);
+    ['Project / task', 'Fri, 11/20 PM', 'Sat, 11/21', 'Sun, 11/22', 'Mon, 11/23', 'Tue, 11/24', 'Wed, 11/25', 'Thu, 11/26', 'Fri, 11/27 AM', 'Total']);
   assert.equal(descendants(root, child => child.tagName === 'INPUT').length, 0);
   assert.equal(descendants(root, child => child.tagName === 'A')[0].href, 'https://tsheet.burnsmcd.com' + href);
-  assert.equal(store.get(priorKey)[0].project, 'From import');
+  assert.equal(store.get(priorKey).rows[0].project, '111 Project A');
 });
 
-test('Import charges fills the exact prior period in an open edit tab when Unanet lookup fails', async () => {
+test('Opening a read-only timesheet caches the exact prior period in an open edit tab when lookup fails', async () => {
   const grid = referenceGrid();
   const store = new Map([[accountKey + '.period.' + Date.UTC(2026, 10, 13), []]]);
   const watch = new Map();
@@ -268,11 +272,11 @@ test('Import charges fills the exact prior period in an open edit tab when Unane
   assert.match(statusText(root), /select Import charges/);
 
   const launcher = load({ route: 'view', heading: priorHeading, historyTable: readOnlyTable(), store, watch });
+  assert.match(statusText(root), /Showing cached hours from Unanet/);
+  assert.equal(tableValues(root).at(-1), '3.50');
+  assert.deepEqual(store.get(priorKey).rows.map(charge => charge.details), [['Office'], ['Field']]);
   launcher.shadowRoot.querySelectorAll('button').find(control => control.textContent === 'Timesheet Helper').click();
   launcher.shadowRoot.querySelectorAll('button').find(control => control.textContent === 'Import charges').click();
-  assert.match(statusText(root), /Showing imported charges/);
-  assert.equal(tableValues(root).at(-1), '3.50');
-  assert.deepEqual(store.get(priorKey).map(charge => charge.details), [['Office'], ['Field']]);
   assert.equal(Object.keys(store.get(accountKey).usage).length, 1);
 });
 
@@ -297,7 +301,7 @@ test('Previous Week ignores owner-mismatched responses and preserves history imp
   assert.equal(Object.keys(store.get(accountKey).usage).length, 1);
 });
 
-function loadEditGrid({ native = false, blank = true, distinct = false } = {}) {
+function loadEditGrid({ native = false, blank = true, distinct = false, store, watch, pageEvents } = {}) {
   const table = element('table');
   const fields = new Map();
   const changes = [];
@@ -370,7 +374,9 @@ function loadEditGrid({ native = false, blank = true, distinct = false } = {}) {
   const jQuery = input => ({ autocomplete: () => pickers.get(input) });
   jQuery.Event = type => new Event(type);
   const page = native ? { projects, jQuery, addTimeRow(count) { addCalls.push(count.value); addRow(); } } : undefined;
-  const mount = load({ heading: 'Time – Timesheet for User, Example A. (11/27/2026 - 12/4/2026)', grid: { table, fields }, page });
+  const form = store ? Object.assign(element('form'), { id: 'time' }) : undefined;
+  form?.append(table);
+  const mount = load({ heading: editHeading, grid: { table, fields, form }, page, pageEvents, store, watch });
   const root = mount.shadowRoot;
   const button = text => root.querySelectorAll('button').find(child => child.textContent === text);
   button('Timesheet Helper').click();
@@ -391,11 +397,49 @@ function loadEditGrid({ native = false, blank = true, distinct = false } = {}) {
     await button('Search Unanet').click();
   };
   const removeRow = id => { table.children = table.children.filter(child => child.id !== id); };
-  return { button, picks, setDay, message, hour, changes, fields, search, addCalls, selectionCalls, removeRow, projects };
+  return { button, picks, setDay, message, hour, changes, fields, search, addCalls, selectionCalls, removeRow, projects, form };
 }
 
+test('Previous Week uses automatically cached edits when offline and prefers verified Unanet hours when available', async () => {
+  const store = new Map();
+  const watch = new Map();
+  const pageEvents = new EventTarget();
+  const { form, hour } = loadEditGrid({ store, watch, pageEvents });
+  assert.deepEqual(store.get(currentEditKey), []);
+
+  hour(0, 3).value = '2.25';
+  form.dispatchEvent(new Event('input'));
+  await new Promise(resolve => setTimeout(resolve, 220));
+  assert.equal(store.get(currentEditKey)[0].hours[3], 225);
+
+  hour(0, 3).value = '4.50';
+  const submit = new Event('submit', { cancelable: true });
+  form.dispatchEvent(submit);
+  assert.equal(submit.defaultPrevented, false);
+  assert.equal(store.get(currentEditKey)[0].hours[3], 450);
+
+  hour(0, 3).value = '5.00';
+  pageEvents.dispatchEvent(new Event('pagehide'));
+  assert.equal(store.get(currentEditKey)[0].hours[3], 500);
+
+  const nextGrid = referenceGrid();
+  load({ heading: nextHeading, grid: nextGrid, store, watch });
+  await settleLookup();
+  const root = reference(nextGrid);
+  assert.match(statusText(root), /may include unsaved changes/);
+  assert.equal(tableValues(root).at(-1), '5.00');
+  assert.deepEqual(descendants(root, child => child.tagName === 'TH').slice(6, 10).map(child => child.textContent),
+    ['Wed, 12/2', 'Thu, 12/3', 'Fri, 12/4 AM', 'Total']);
+
+  const savedHeading = 'Time – Timesheet for Example A. User (90701) (11/27/2026 - 12/4/2026)';
+  load({ route: 'view', heading: savedHeading, historyTable: readOnlyTable(), store, watch });
+  assert.match(statusText(root), /cached hours from Unanet/);
+  assert.equal(tableValues(root).at(-1), '3.50');
+});
+
 test('selected current rows receive a balanced quarter-hour split without a native picker', async () => {
-  const { button, picks, setDay, message, hour, changes } = loadEditGrid();
+  const store = new Map();
+  const { button, picks, setDay, message, hour, changes } = loadEditGrid({ store });
   assert.equal(picks().length, 3);
   picks()[1].click();
   picks()[2].click();
@@ -416,6 +460,7 @@ test('selected current rows receive a balanced quarter-hour split without a nati
   assert.deepEqual([0, 1, 2].map(day => hour(1, day).value), ['0.50', '0.25', '0.50']);
   assert.deepEqual([0, 1, 2].map(day => hour(2, day).value), ['0.25', '0.50', '0.50']);
   assert.equal(hour(0, 0).value, '');
+  assert.deepEqual(store.get(currentEditKey).map(charge => charge.hours.slice(0, 3)), [[50, 25, 50], [25, 50, 50]]);
 });
 
 test('an occupied cell blocks Apply for the selected current row', () => {

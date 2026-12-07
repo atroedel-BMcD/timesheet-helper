@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Timesheet Helper
 // @namespace    burnsmcd.timesheet-helper
-// @version      0.1.6
+// @version      0.1.7
 // @description  Find and reuse Unanet charges and preview daily hour splits.
 // @updateURL    https://raw.githubusercontent.com/atroedel-BMcD/timesheet-helper/refs/heads/main/Timesheet%20Helper.user.js
 // @downloadURL  https://raw.githubusercontent.com/atroedel-BMcD/timesheet-helper/refs/heads/main/Timesheet%20Helper.user.js
@@ -18,7 +18,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.1.6';
+  const VERSION = '0.1.7';
   const QUARTER_HOUR = 25;
   const { origin, pathname, searchParams } = new URL(location.href);
   if (origin !== 'https://tsheet.burnsmcd.com' || !pathname.startsWith('/action/')) return;
@@ -52,6 +52,10 @@
   const draft = new Map();
   const rangeStart = sheetHeading?.dates[0];
   const rangeEnd = sheetHeading?.dates[1];
+  const ownWeek = ownSheet && rangeEnd - rangeStart === weekLength;
+  const dateLabel = new Intl.DateTimeFormat('en-US', {
+    weekday: 'short', month: 'numeric', day: 'numeric', timeZone: 'UTC'
+  });
 
   function readDates(value) {
     return [...value.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g)]
@@ -114,14 +118,15 @@
     for (const row of table?.rows ?? []) {
       const rowProject = clean(row.querySelector('td.project')?.textContent);
       if (rowProject) project = rowProject;
-      const task = clean(row.querySelector('td.task')?.textContent);
-      if (project && task) yield { row, project, task };
+      const taskCell = row.querySelector('td.task');
+      if (project && taskCell) yield { row, project, task: clean(taskCell.textContent) };
     }
   }
 
   function readHistory(table) {
     const charges = new Map();
     for (const { row, project, task } of historyLines(table)) {
+      if (!task) continue;
       const hourCells = [...row.querySelectorAll('td.weekday, td.weekend, td.hours, td.total')];
       if (!hourCells.length && row.cells.length > 5) hourCells.push(row.cells[row.cells.length - 1]);
       const charged = hourCells.some(cell => {
@@ -137,12 +142,28 @@
   }
 
   const snapshotKey = start => storeKey + '.period.' + start;
+  const editSnapshotKey = start => snapshotKey(start) + '.edit';
   const sumHours = hours => hours.reduce((sum, amount) => sum + amount, 0);
 
-  function recordedHours(cell) {
-    const text = clean(cell?.textContent).replace(/^−/u, '-');
-    if (cell && ['', '-', '–', '—'].includes(text)) return 0;
-    return /^-?(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(text) ? Math.round(Number(text) * 100) : NaN;
+  function cacheWeek(key, value) {
+    try {
+      if (JSON.stringify(GM_getValue(key, null)) !== JSON.stringify(value)) GM_setValue(key, value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function recordedHours(value) {
+    const text = clean(value).replace(/^−/u, '-');
+    if (['', '-', '–', '—'].includes(text)) return 0;
+    return /^-?(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(text) ? Math.round(Number(text) * 100) : NaN;
+  }
+
+  function periodDayLabel(date, index, dayCount) {
+    const halfFriday = date.getUTCDay() === 5 && dayCount > 1;
+    const suffix = halfFriday && index === 0 ? ' PM' : halfFriday && index === dayCount - 1 ? ' AM' : '';
+    return dateLabel.format(date) + suffix;
   }
 
   function readWeeklyHours(table) {
@@ -156,8 +177,9 @@
       const totalIndex = cells.indexOf(total);
       const taskIndex = cells.indexOf(row.querySelector('td.task'));
       const daily = marked.length === dayCount ? marked : cells.slice(Math.max(taskIndex + 1, totalIndex - dayCount), totalIndex);
-      const hours = daily.map(recordedHours);
-      if (hours.length !== dayCount || !hours.every(Number.isSafeInteger) || sumHours(hours) !== recordedHours(total)) return null;
+      const hours = daily.map(cell => recordedHours(cell.textContent));
+      if (!total || hours.length !== dayCount || !hours.every(Number.isSafeInteger) ||
+        sumHours(hours) !== recordedHours(total.textContent)) return null;
       if (!hours.some(amount => amount !== 0)) continue;
       const details = ['td.paycode, td.pay_code', 'td.location, td.loc']
         .map(selector => clean(row.querySelector(selector)?.textContent)).filter(Boolean);
@@ -168,7 +190,7 @@
     const emptyTotal = [...table?.rows ?? []].some(row => {
       const [label, ...cells] = row.cells;
       return /^totals?$/i.test(clean(label?.textContent)) && cells.length === dayCount + 1 &&
-        cells.every(cell => recordedHours(cell) === 0);
+        cells.every(cell => recordedHours(cell.textContent) === 0);
     });
     return emptyTotal ? [] : null;
   }
@@ -247,20 +269,63 @@
 
   function readDays() {
     const headers = [...grid()?.querySelectorAll('th[id^="_t_date_"]') ?? []];
-    const dateFormat = new Intl.DateTimeFormat('en-US', {
-      weekday: 'short', month: 'numeric', day: 'numeric', timeZone: 'UTC'
-    });
     if (headers.length !== (rangeEnd - rangeStart) / dayLength + 1) return [];
     const days = headers.flatMap(header => {
       const index = Number(header.id.slice('_t_date_'.length));
-      const nativeDay = clean(header.textContent).match(/(\d+)$/)?.[1];
+      const nativeDay = clean(header.textContent).match(/(\d+)(?:\s+[AP]M)?$/i)?.[1];
       const date = new Date(rangeStart + index * dayLength);
       if (!Number.isInteger(index) || index < 0 || index >= headers.length || +nativeDay !== date.getUTCDate()) return [];
-      const halfFriday = date.getUTCDay() === 5 && headers.length > 1;
-      const suffix = halfFriday && index === 0 ? ' PM' : halfFriday && index === headers.length - 1 ? ' AM' : '';
-      return [{ index, label: dateFormat.format(date) + suffix }];
+      return [{ index, label: periodDayLabel(date, index, headers.length) }];
     });
-    return days.length === headers.length ? days : [];
+    return new Set(days.map(day => day.index)).size === headers.length ? days : [];
+  }
+
+  function readEditedWeek() {
+    const days = readDays();
+    if (!days.length) return null;
+    const charges = [];
+    let foundHours = false;
+    for (const row of readRows()) {
+      const hours = Array(days.length).fill(0);
+      for (const { index } of days) {
+        const field = document.getElementById('d_' + row.id + '_' + index);
+        if (!field || !row.element.contains(field)) continue;
+        foundHours = true;
+        hours[index] = field.validity?.badInput ? NaN : recordedHours(field.value);
+      }
+      if (!hours.every(Number.isSafeInteger)) return null;
+      if (!hours.some(amount => amount !== 0)) continue;
+      if (!row.project || !hasKey(row.projectId) || Boolean(row.task) !== hasKey(row.taskId)) return null;
+      charges.push({ project: row.project, task: row.task, details: nativeRowDetails(row.id).filter(Boolean), hours });
+    }
+    return foundHours ? charges : null;
+  }
+
+  function watchEditedWeek(form) {
+    const key = editSnapshotKey(rangeStart);
+    const opening = readEditedWeek();
+    let lastCapture = JSON.stringify(opening);
+    let pending;
+    if (opening && !GM_getValue(key, null)) cacheWeek(key, opening);
+
+    function capture(force = false) {
+      clearTimeout(pending);
+      if (busy) return;
+      const rows = readEditedWeek();
+      const signature = JSON.stringify(rows);
+      if (rows && (force || signature !== lastCapture) && cacheWeek(key, rows)) lastCapture = signature;
+    }
+
+    function schedule() {
+      clearTimeout(pending);
+      pending = setTimeout(capture, 200);
+    }
+
+    form.addEventListener('input', schedule, true);
+    form.addEventListener('change', schedule, true);
+    form.addEventListener('submit', () => capture(true), true);
+    window.addEventListener('pagehide', () => capture());
+    return capture;
   }
 
   function hoursUnits(value) {
@@ -541,7 +606,8 @@
   const styles = `
     :host {
       ${pursuitColors}
-      all:initial; position:fixed; right:16px; bottom:16px; z-index:9999;
+      --helper-bottom:max(64px, calc(var(--unanet-footer-height, 0px) + 16px));
+      all:initial; position:fixed; right:16px; bottom:var(--helper-bottom); z-index:9999;
       color:var(--basic-black); font:14px/1.45 system-ui, sans-serif;
     }
     *,*::before,*::after {box-sizing:border-box}
@@ -557,7 +623,7 @@
     .launch {display:flex; align-items:center; gap:9px; background:var(--midnight); color:white; border-color:var(--midnight); box-shadow:0 4px 18px #002D5933; padding:9px 12px}
     .launch:hover:not(:disabled) {background:var(--sapphire); color:white}
     .mark {display:inline-flex; color:var(--safety-neon)} .mark svg {height:18px; width:18px}
-    .panel {display:flex; flex-direction:column; width:min(520px,calc(100vw - 32px)); max-height:calc(100vh - 32px); margin:0; background:white; border:1px solid var(--smoke); border-radius:12px; overflow:hidden; box-shadow:0 10px 36px #002D5940}
+    .panel {display:flex; flex-direction:column; width:min(960px,calc(100vw - 32px)); max-height:calc(100dvh - var(--helper-bottom) - 16px); margin:0; background:white; border:1px solid var(--smoke); border-radius:12px; overflow:hidden; box-shadow:0 10px 36px #002D5940}
     .top {display:flex; align-items:center; gap:10px; background:var(--midnight); color:white; padding:12px 14px}
     h2 {margin:0; font-size:17px; font-weight:700; flex:1}
     h3 {font-size:14px; margin:12px 0 6px}
@@ -592,6 +658,8 @@
     .actions {display:flex; flex-wrap:wrap; gap:8px; margin-top:12px}
     .matrix {width:100%; overflow:auto; margin-top:10px}
     table {border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums}
+    .matrix th:first-child {width:23%; min-width:7rem; overflow-wrap:anywhere}
+    .matrix th {white-space:normal}
     th,td {border-bottom:1px solid var(--cloud); padding:5px 7px; text-align:right; white-space:nowrap}
     th:first-child,td:first-child {text-align:left}
     thead,tfoot {background:var(--cloud); color:var(--midnight); font-weight:650}
@@ -650,6 +718,12 @@
   panel.append(top, navigation, body, feedback);
   root.append(node('style', styles), launcher, panel);
   document.body.append(mount);
+  const nativeFooter = document.getElementById('page-footer');
+  if (nativeFooter && typeof ResizeObserver === 'function') {
+    const clearFooter = () => mount.style.setProperty('--unanet-footer-height', Math.ceil(nativeFooter.getBoundingClientRect().height) + 'px');
+    clearFooter();
+    new ResizeObserver(clearFooter).observe(nativeFooter);
+  }
   try {
     migrateLegacyStorage();
   } catch (error) {
@@ -662,6 +736,7 @@
   let nativeResults = [];
   let searchRun = 0;
   let busy = false;
+  let captureEditedWeek;
 
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand(`Open Timesheet Helper (v${VERSION})`, () => showPanel(true));
@@ -930,22 +1005,21 @@
   function renderHistory() {
     const table = document.querySelector('table.timesheet');
     const charges = readHistory(table);
-    const canImportWeek = ownSheet && rangeEnd - rangeStart === weekLength;
-    const weeklyHours = canImportWeek ? readWeeklyHours(table) : null;
-    const description = canImportWeek
+    const weeklyHours = ownWeek ? readWeeklyHours(table) : null;
+    const description = ownWeek
       ? 'Import charges into Recent and Most Used and save daily hours for Previous Week in this browser.'
       : 'Import project and task names with recorded hours into Recent and Most Used.';
     body.append(node('p', description, 'muted'));
     const importButton = button('Import charges', () => {
       try {
         remember(charges, rangeEnd);
-        if (weeklyHours) GM_setValue(snapshotKey(rangeStart), weeklyHours);
+        if (weeklyHours && !cacheWeek(snapshotKey(rangeStart), { rows: weeklyHours })) throw new Error('Weekly cache unavailable');
       } catch {
         message('The browser could not finish saving the import. Try Import charges again.', 'warning');
         return;
       }
       const result = `Imported ${charges.length} ${charges.length === 1 ? 'charge' : 'charges'}.`;
-      if (canImportWeek && !weeklyHours) {
+      if (ownWeek && !weeklyHours) {
         message(result + ' The daily hours could not be verified for Previous Week.', 'warning');
       } else {
         message(weeklyHours ? result + ' Daily hours saved for Previous Week.' : result, 'success');
@@ -974,14 +1048,11 @@
     const header = node('thead');
     const labels = node('tr');
     labels.append(node('th', 'Project / task'));
-    const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'UTC' });
     const dayCount = weekLength / dayLength + 1;
     const totals = Array(dayCount).fill(0);
     for (const index of totals.keys()) {
       const date = new Date(start + index * dayLength);
-      const friday = date.getUTCDay() === 5;
-      const suffix = friday && index === 0 ? ' PM' : friday && index === dayCount - 1 ? ' AM' : '';
-      const day = node('th', weekday.format(date) + suffix);
+      const day = node('th', periodDayLabel(date, index, dayCount));
       day.scope = 'col';
       labels.append(day);
     }
@@ -993,7 +1064,8 @@
       const row = node('tr');
       const label = node('th');
       label.scope = 'row';
-      label.append(node('strong', project), node('span', task));
+      label.append(node('strong', project));
+      if (task) label.append(node('span', task));
       if (details.length) label.append(node('small', details.join(' · ')));
       row.append(label);
       for (const [index, amount] of hours.entries()) {
@@ -1019,12 +1091,11 @@
     output.replaceChildren(scroller);
   }
 
-  function mountPreviousWeek() {
-    const form = grid()?.closest('form#time');
-    if (!form) return;
+  function mountPreviousWeek(form) {
     const start = rangeStart - weekLength;
     const end = rangeEnd - weekLength;
     const key = snapshotKey(start);
+    const editKey = editSnapshotKey(start);
     const date = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
 
     const layout = node('div');
@@ -1073,11 +1144,17 @@
     let live = null;
     let loading = false;
     function renderReference() {
-      const rows = live?.rows ?? GM_getValue(key, null);
+      const saved = live ? null : GM_getValue(key, null);
+      const imported = Array.isArray(saved);
+      const confirmed = imported ? saved : saved?.rows;
+      const cachedEdit = live || confirmed ? null : GM_getValue(editKey, null);
+      const rows = live?.rows ?? confirmed ?? cachedEdit;
       if (rows) renderWeeklyHours(output, start, rows);
       else output.replaceChildren();
       status.textContent = live ? 'From Unanet' : loading ? 'Checking Unanet…' :
-        rows ? 'Showing imported charges from this browser.' :
+        imported ? 'Showing imported charges from this browser.' :
+        confirmed ? 'Showing cached hours from Unanet.' :
+        cachedEdit ? 'Showing hours cached from the edit form. They may include unsaved changes.' :
           'Could not load this period. Open last week’s timesheet and select Import charges in Timesheet Helper.';
       link.href = live?.url ?? listPath;
       link.textContent = live ? 'Open prior timesheet' : 'Open timesheet list';
@@ -1090,6 +1167,7 @@
       renderReference();
       try {
         live = await loadPreviousWeek(start, end);
+        if (live) cacheWeek(key, { rows: live.rows });
       } catch {
         live = null;
       } finally {
@@ -1098,7 +1176,10 @@
       }
     }
 
-    if (typeof GM_addValueChangeListener === 'function') GM_addValueChangeListener(key, renderReference);
+    if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(key, renderReference);
+      GM_addValueChangeListener(editKey, renderReference);
+    }
     void refresh();
   }
 
@@ -1218,6 +1299,7 @@
         fields.disabled = false;
         for (const tabButton of navigation.querySelectorAll('button')) tabButton.disabled = false;
         busy = false;
+        captureEditedWeek?.();
         if (!panel.hidden) preview.focus();
       }
     }, 'primary');
@@ -1260,5 +1342,14 @@
     else renderSaved();
   }
 
-  if (edit && ownSheet && rangeEnd - rangeStart === weekLength) mountPreviousWeek();
+  if (edit && ownWeek) {
+    const form = grid()?.closest('form#time');
+    if (form) {
+      captureEditedWeek = watchEditedWeek(form);
+      mountPreviousWeek(form);
+    }
+  } else if (view && ownWeek) {
+    const rows = readWeeklyHours(document.querySelector('table.timesheet'));
+    if (rows) cacheWeek(snapshotKey(rangeStart), { rows });
+  }
 })();
